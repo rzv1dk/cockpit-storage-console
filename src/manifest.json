@@ -1,0 +1,13 @@
+{
+    "version": 0,
+    "requires": { "cockpit": "300" },
+    "menu": {
+        "index": {
+            "label": "Storage Console",
+            "order": 35,
+            "keywords": [
+                { "matches": ["nas", "samba", "smb", "nfs", "share", "shared folder", "users", "groups", "time machine"] }
+            ]
+        }
+    }
+}

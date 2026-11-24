@@ -1,0 +1,1008 @@
+/* Storage Console – UI. Plain DOM; user data only ever goes into text nodes. */
+"use strict";
+
+/* ---------------- tiny DOM helpers ---------------- */
+
+function h(tag, attrs, ...kids) {
+    const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+        if (v === null || v === undefined || v === false) continue;
+        if (k === "class") el.className = v;
+        else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2), v);
+        else if (k === "value") el.value = v;
+        else if (k === "checked" || k === "disabled" || k === "readOnly") el[k] = !!v;
+        else el.setAttribute(k, v === true ? "" : v);
+    }
+    add(el, kids);
+    return el;
+}
+function add(el, kids) {
+    for (const k of kids.flat(Infinity)) {
+        if (k === null || k === undefined || k === false) continue;
+        el.append(k instanceof Node ? k : document.createTextNode(String(k)));
+    }
+}
+
+const ICONS = {
+    logo: '<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 7h6M9 11h6"/><circle cx="12" cy="16.5" r="1.2"/>',
+    grid: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+    user: '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/>',
+    users: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.5 3-5.5 6.5-5.5s6.5 2 6.5 5.5"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18 14.8c2.2.6 3.5 2.4 3.5 5.2"/>',
+    folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+    smb: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>',
+    nfs: '<rect x="3" y="4" width="18" height="7" rx="1.5"/><rect x="3" y="13" width="18" height="7" rx="1.5"/><path d="M7 7.5h.01M7 16.5h.01"/>',
+    power: '<path d="M12 3v8"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/>',
+    plus: '<path d="M12 5v14M5 12h14"/>',
+    edit: '<path d="M4 20h4L19 9l-4-4L4 16z"/>',
+    trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
+    key: '<circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M16 7l3 3"/>',
+    lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+    refresh: '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>',
+    search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/>',
+    close: '<path d="M6 6l12 12M18 6L6 18"/>',
+    shield: '<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/>',
+    warn: '<path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18h.01"/>',
+    info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5h.01"/>',
+    up: '<path d="M12 19V5M6 11l6-6 6 6"/>',
+    download: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',
+};
+function icon(name) {
+    const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    s.setAttribute("viewBox", "0 0 24 24");
+    s.setAttribute("class", "ic");
+    s.setAttribute("aria-hidden", "true");
+    s.innerHTML = ICONS[name]; // constant strings only
+    return s;
+}
+const btn = (label, onclick, { kind = "", ic, disabled } = {}) =>
+    h("button", { class: `btn ${kind}`, onclick, disabled, type: "button" }, ic && icon(ic), label);
+const iconBtn = (ic, title, onclick, kind = "") =>
+    h("button", { class: `btn iconbtn ${kind}`, title, "aria-label": title, onclick, type: "button" }, icon(ic));
+const badge = (text, kind = "") => h("span", { class: `badge ${kind}` }, text);
+
+function field(label, ...ctl) {
+    return [h("label", { class: "lbl" }, label), h("div", { class: "ctl" }, ...ctl)];
+}
+const helpText = t => h("div", { class: "help" }, t);
+function textIn(obj, key, attrs = {}) {
+    return h("input", { type: "text", value: obj[key] ?? "", oninput: e => { obj[key] = e.target.value; attrs.onedit?.(e) }, ...attrs, onedit: null });
+}
+function checkIn(obj, key, label, onchange) {
+    return h("label", { class: "check" },
+        h("input", { type: "checkbox", checked: obj[key], onchange: e => { obj[key] = e.target.checked; onchange?.() } }), label);
+}
+function selectIn(obj, key, options, onchange) {
+    return h("select", { onchange: e => { obj[key] = e.target.value; onchange?.() } },
+        options.map(([v, l]) => h("option", { value: v, selected: obj[key] === v ? "" : null }, l)));
+}
+function switchIn(checked, onchange, disabled) {
+    return h("label", { class: "switch" },
+        h("input", { type: "checkbox", checked, disabled, onchange: e => onchange(e.target.checked) }), h("span"));
+}
+
+function toast(msg, bad = false) {
+    let box = document.querySelector(".toasts");
+    if (!box) { box = h("div", { class: "toasts" }); document.body.append(box) }
+    const t = h("div", { class: `toast ${bad ? "bad" : ""}`, role: "status" }, msg);
+    box.append(t);
+    setTimeout(() => t.remove(), bad ? 9000 : 4000);
+}
+
+/* ---------------- modal ---------------- */
+
+const modalStack = []; // so Escape only closes the topmost dialog
+
+function openModal({ title, size = "", tabs, render, saveLabel = "Save", kind = "primary", onSave }) {
+    let tab = tabs ? tabs[0].id : null;
+    const err = h("div", { class: "err", role: "alert" });
+    const body = h("div", { class: "modal-body" });
+    const tabbar = tabs ? h("div", { class: "tabs", role: "tablist" }) : null;
+    const saveBtn = h("button", { class: `btn ${kind}`, type: "button", onclick: save }, saveLabel);
+    const esc = e => { if (e.key === "Escape" && modalStack[modalStack.length - 1] === ov) close() };
+    const ov = h("div", { class: "overlay" },
+        h("div", { class: `modal ${size}`, role: "dialog", "aria-label": title },
+            h("div", { class: "modal-head" }, title, h("span", { class: "spacer" }), iconBtn("close", "Close", () => close())),
+            tabbar, body,
+            h("div", { class: "modal-foot" }, err, btn("Cancel", () => close()), saveBtn)));
+    function close() {
+        ov.remove(); document.removeEventListener("keydown", esc);
+        const i = modalStack.indexOf(ov); if (i >= 0) modalStack.splice(i, 1);
+    }
+    function draw() {
+        if (tabbar) tabbar.replaceChildren(...tabs.filter(t => !t.hidden).map(t =>
+            h("button", { class: t.id === tab ? "on" : "", type: "button", onclick: () => { tab = t.id; draw() } }, t.label)));
+        const content = tabs ? tabs.find(t => t.id === tab).render(draw) : render(draw);
+        body.replaceChildren(...[content].flat());
+    }
+    async function save() {
+        err.textContent = "";
+        saveBtn.disabled = true;
+        try { await onSave(); close() } catch (e) { err.textContent = e.message; console.error(e) } finally { saveBtn.disabled = false }
+    }
+    document.body.append(ov);
+    modalStack.push(ov);
+    document.addEventListener("keydown", esc);
+    draw();
+    ov.querySelector(".modal-body input:not([readonly]), .modal-body select")?.focus();
+}
+
+function confirmModal(title, message, label, action, extra) {
+    openModal({ title, size: "small", saveLabel: label, kind: "danger solid", render: () => [h("p", {}, message), extra || null], onSave: action });
+}
+
+/* ---------------- state ---------------- */
+
+const S = {
+    page: "overview", self: null, admin: null,
+    ids: null, shares: null, nfs: null, services: null, err: {},
+    sel: { users: new Set(), groups: new Set(), shares: new Set() },
+    q: { users: "", groups: "", shares: "" },
+    sizes: {}, // path -> { state: "pending"|"ok"|"err", bytes, partial, err, vol }
+    installing: new Set(), // package names being installed
+    nfsSwitching: null, // "kernel" | "ganesha" while switching
+};
+
+async function load(...what) {
+    if (!what.length) what = ["ids", "shares", "nfs", "services"];
+    const fns = { ids: NAS.loadIdentities, shares: NAS.loadShares, nfs: NAS.loadNfs, services: NAS.loadServices };
+    await Promise.all(what.map(async k => {
+        try { S[k] = await fns[k](); delete S.err[k] } catch (e) { S.err[k] = e.message; S[k] = S[k] || null }
+    }));
+    render();
+}
+
+/* Folder sizes: measured only on request (toolbar button or per-row link),
+   two at a time, cached per path until recalculated. */
+let measuring = 0;
+const sizeQueue = [];
+function measureSizes(paths) {
+    for (const p of paths) {
+        if (!p || S.sizes[p]?.state === "pending") continue;
+        S.sizes[p] = { state: "pending" };
+        sizeQueue.push(p);
+    }
+    if (S.page === "shares") render();
+    pumpSizes();
+}
+function pumpSizes() {
+    while (measuring < 2 && sizeQueue.length) measureOne(sizeQueue.shift());
+}
+async function measureOne(path) {
+    measuring++;
+    const z = S.sizes[path] = { state: "pending" };
+    const [size, vol] = await Promise.allSettled([NAS.folderSize(path, S.admin === true), NAS.volumeOf(path)]);
+    if (size.status === "fulfilled") Object.assign(z, size.value, { state: "ok" });
+    else Object.assign(z, { state: "err", err: size.reason.message });
+    if (vol.status === "fulfilled") z.vol = vol.value;
+    measuring--;
+    if (S.page === "shares") render();
+    pumpSizes();
+}
+
+function fmtBytes(b) {
+    if (!Number.isFinite(b)) return "—";
+    const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+    let i = 0;
+    while (b >= 1024 && i < units.length - 1) { b /= 1024; i++ }
+    return `${i === 0 || b >= 100 ? Math.round(b) : b.toFixed(1)} ${units[i]}`;
+}
+
+function sizeCell(s) {
+    const z = S.sizes[s.path];
+    if (!s.path) return h("td", { class: "muted" }, "—");
+    if (!z) return h("td", { class: "size" }, h("button", { class: "linkbtn", type: "button", onclick: () => measureSizes([s.path]) }, "Calculate"));
+    if (z.state === "pending") return h("td", { class: "muted" }, "Calculating…");
+    const kids = [z.state === "err"
+        ? h("div", { class: "muted", title: z.err }, "Unknown")
+        : h("div", { class: "name", title: z.partial ? "Some files couldn't be read, so the real size may be larger." : null },
+            fmtBytes(z.bytes), z.partial ? "+" : "")];
+    const v = z.vol;
+    if (v && v.size) {
+        const pct = Math.min(100, Math.round(v.used / v.size * 100));
+        const fill = h("span", { class: pct >= 90 ? "hi" : pct >= 75 ? "mid" : "" });
+        fill.style.width = `${pct}%`; // CSSOM, allowed under Cockpit's CSP (style attributes are not)
+        kids.push(h("div", { class: "bar", title: `Volume ${v.mount} (${v.source}): ${fmtBytes(v.used)} used of ${fmtBytes(v.size)} (${pct}%)` }, fill),
+            h("div", { class: "sub" }, `${fmtBytes(v.avail)} free on ${v.mount}`));
+    }
+    return h("td", { class: "size" }, kids);
+}
+
+async function act(fn, ok, ...reload) {
+    try { await fn(); if (ok) toast(ok) } catch (e) { toast(e.message, true) }
+    await load(...reload);
+}
+
+/* ---------------- shell ---------------- */
+
+const NAV = [
+    ["", [["overview", "Overview", "grid"]]],
+    ["Privilege", [["users", "Users", "user"], ["groups", "User Groups", "users"], ["shares", "Shared Folders", "folder"]]],
+    ["File Services", [["smb", "Win/Mac (SMB)", "smb"], ["nfs", "NFS", "nfs"], ["services", "Service Status", "power"]]],
+];
+
+function counts() {
+    return {
+        users: S.ids?.users.length, groups: S.ids?.groups.length,
+        shares: S.shares?.shares.length, nfs: S.nfs?.exports.length,
+    };
+}
+
+function render() {
+    const active = document.activeElement;
+    const fk = active?.dataset?.fk, pos = active?.selectionStart;
+    const c = counts();
+    const adminChip = S.admin === false
+        ? h("span", { class: "chip warn", title: "Turn on administrative access in Cockpit's top bar" }, icon("lock"), "Limited access")
+        : S.admin ? h("span", { class: "chip" }, icon("shield"), "Administrator") : null;
+
+    const app = document.getElementById("app");
+    app.replaceChildren(
+        h("header", { class: "topbar" },
+            h("div", { class: "brand" }, h("span", { class: "logo" }, icon("logo")), "Storage Console"),
+            h("span", { class: "spacer" }), adminChip,
+            iconBtn("refresh", "Reload", () => load())),
+        h("div", { class: "main" },
+            h("nav", { class: "sidebar" }, NAV.map(([sec, items]) => [
+                sec ? h("div", { class: "sec" }, sec) : null,
+                items.map(([id, label, ic]) => h("a", {
+                    class: S.page === id ? "active" : "", href: `#/${id}`,
+                    onclick: e => { e.preventDefault(); cockpit.location.go([id]) },
+                }, icon(ic), h("span", {}, label), c[id] !== undefined ? h("span", { class: "count" }, c[id]) : null)),
+            ])),
+            h("main", { class: "content" }, (PAGES[S.page] || PAGES.overview)())));
+
+    if (fk) {
+        const el = document.querySelector(`[data-fk="${fk}"]`);
+        if (el) { el.focus(); if (pos !== undefined && pos !== null) el.setSelectionRange(pos, pos) }
+    }
+}
+
+function pageHead(title, desc, ...right) {
+    return h("div", { class: "page-head" }, h("div", {}, h("h1", {}, title), desc ? h("p", {}, desc) : null),
+        h("span", { class: "spacer" }), ...right);
+}
+function adminBanner() {
+    if (S.admin !== false) return null;
+    return h("div", { class: "banner warn" }, icon("lock"), h("div", { class: "txt" },
+        h("b", {}, "Limited access. "), "Click ", h("b", {}, "Limited access"), " in Cockpit's top bar and enter your password to make changes."));
+}
+function errBanner(key) {
+    return S.err[key] ? h("div", { class: "banner bad" }, icon("warn"), h("div", { class: "txt" }, S.err[key])) : null;
+}
+const loading = () => h("div", { class: "loading" }, "Loading…");
+function searchBox(key, placeholder) {
+    return h("div", { class: "search" }, icon("search"),
+        h("input", { type: "search", placeholder, value: S.q[key], "data-fk": `q-${key}`, oninput: e => { S.q[key] = e.target.value; render() } }));
+}
+function selHeader(key, rows) {
+    const all = rows.length > 0 && rows.every(r => S.sel[key].has(r));
+    return h("th", { class: "chk" }, h("input", {
+        type: "checkbox", checked: all, "aria-label": "Select all",
+        onchange: e => { rows.forEach(r => e.target.checked ? S.sel[key].add(r) : S.sel[key].delete(r)); render() },
+    }));
+}
+function selCell(key, id, disabled) {
+    return h("td", { class: "chk" }, h("input", {
+        type: "checkbox", checked: S.sel[key].has(id), disabled, "aria-label": `Select ${id}`,
+        onchange: e => { e.target.checked ? S.sel[key].add(id) : S.sel[key].delete(id); render() },
+    }));
+}
+const matches = (q, ...fields) => !q || fields.some(f => (f || "").toLowerCase().includes(q.toLowerCase()));
+const groupLabel = g => g === "sudo" ? "administrators" : g;
+
+/* ---------------- pages ---------------- */
+
+const PAGES = {};
+
+PAGES.overview = () => {
+    const smb = S.services?.find(s => s.key === "smbd.service");
+    const nfs = S.services?.find(s => s.key === "nfs-server.service");
+    const state = s => !s ? "…" : !s.installed ? "Not installed" : s.active === "active" ? "Running" : "Stopped";
+    const tile = (page, ic, color, title, sub) => h("button", { class: "tile", type: "button", onclick: () => cockpit.location.go([page]) },
+        h("span", { class: `tic ${color}` }, icon(ic)), h("span", {}, h("div", { class: "tt" }, title), h("div", { class: "ts" }, sub)));
+    const n = (v, one, many) => v === undefined || v === null ? "…" : `${v} ${v === 1 ? one : many}`;
+    return [
+        pageHead("Overview", "Manage who can access this NAS and what they can see."),
+        adminBanner(),
+        h("div", { class: "tiles-sec" }, "Privilege"),
+        h("div", { class: "tiles" },
+            tile("users", "user", "c-blue", "Users", n(S.ids?.users.length, "account", "accounts")),
+            tile("groups", "users", "c-violet", "User Groups", n(S.ids?.groups.length, "group", "groups")),
+            tile("shares", "folder", "c-amber", "Shared Folders", n(S.shares?.shares.length, "folder", "folders"))),
+        h("div", { class: "tiles-sec" }, "File Services"),
+        h("div", { class: "tiles" },
+            tile("smb", "smb", "c-teal", "Win/Mac (SMB)", state(smb)),
+            tile("nfs", "nfs", "c-green", "NFS", `${state(nfs)} · ${n(S.nfs?.exports.length, "export", "exports")}`),
+            tile("services", "power", "c-slate", "Service Status", "Start, stop and enable services")),
+    ];
+};
+
+/* ----- Users ----- */
+
+PAGES.users = () => {
+    const head = pageHead("Users", "Local accounts that can sign in to shared folders.");
+    if (!S.ids) return [head, errBanner("ids") || loading()];
+    const rows = S.ids.users.filter(u => matches(S.q.users, u.name, u.fullname));
+    const sel = [...S.sel.users].filter(n => S.ids.users.some(u => u.name === n));
+    return [head, adminBanner(), errBanner("ids"),
+        h("div", { class: "panel" },
+            h("div", { class: "toolbar" },
+                btn("Create user", () => userModal(), { kind: "primary", ic: "plus" }),
+                btn("Delete", () => deleteUsers(sel), { kind: "danger", ic: "trash", disabled: !sel.length }),
+                h("span", { class: "spacer" }), searchBox("users", "Search users")),
+            rows.length ? h("table", { class: "grid" },
+                h("thead", {}, h("tr", {}, selHeader("users", rows.filter(u => u.name !== S.self).map(u => u.name)),
+                    h("th", {}, "Username"), h("th", {}, "Groups"), h("th", {}, "Login"), h("th", {}, "Win/Mac access"), h("th", {}))),
+                h("tbody", {}, rows.map(u => h("tr", { class: S.sel.users.has(u.name) ? "sel" : "" },
+                    selCell("users", u.name, u.name === S.self),
+                    h("td", {}, h("div", { class: "name" }, u.name, " ", u.name === S.self ? badge("you", "info") : null),
+                        h("div", { class: "sub" }, u.fullname || "—")),
+                    h("td", {}, h("div", { class: "tags" }, u.groups.map(g => badge(groupLabel(g), g === "sudo" ? "warn" : "")))),
+                    h("td", {}, u.shell.endsWith("nologin") || u.shell.endsWith("false") ? "Files only" : "Shell"),
+                    h("td", {}, u.smb === "enabled" ? badge("Enabled", "ok") : u.smb === "disabled" ? badge("Disabled", "bad") : badge("No password")),
+                    h("td", { class: "act" },
+                        iconBtn("edit", "Edit", () => userModal(u)),
+                        iconBtn("key", "Change password", () => passwordModal(u)),
+                        u.name !== S.self ? iconBtn("trash", "Delete", () => deleteUsers([u.name]), "danger") : null))))
+            ) : h("div", { class: "empty" }, S.q.users ? "No users match." : "No users yet.")),
+    ];
+};
+
+function groupPicker(m, exclude = []) {
+    const groups = S.ids.groups.filter(g => !exclude.includes(g.name));
+    if (!groups.length) return h("div", { class: "help" }, "No groups yet.");
+    return h("div", { class: "pick" }, groups.map(g => h("label", { class: "check" },
+        h("input", { type: "checkbox", checked: m.groups.has(g.name), onchange: e => e.target.checked ? m.groups.add(g.name) : m.groups.delete(g.name) }),
+        groupLabel(g.name), g.name === "sudo" ? h("span", { class: "muted" }, "(full admin rights)") : null)));
+}
+
+function userModal(u) {
+    const isNew = !u;
+    const m = isNew
+        ? { name: "", fullname: "", password: "", confirm: "", shell: "/usr/sbin/nologin", groups: new Set(), smb: true, home: true }
+        : { name: u.name, fullname: u.fullname, shell: u.shell, groups: new Set(u.groups), smb: u.smb === "enabled" };
+    const shells = Object.entries(NAS.SHELLS);
+    if (!isNew && !NAS.SHELLS[u.shell]) shells.push([u.shell, `Other (${u.shell})`]);
+
+    openModal({
+        title: isNew ? "Create user" : `Edit user – ${u.name}`,
+        saveLabel: isNew ? "Create" : "Save",
+        render: () => h("div", { class: "form" },
+            field("Username", textIn(m, "name", { readOnly: !isNew, autocomplete: "off", spellcheck: "false" }),
+                isNew ? helpText("Lowercase letters, digits, _ and -. Can't be changed later.") : null),
+            field("Full name", textIn(m, "fullname")),
+            isNew ? [
+                field("Password", h("input", { type: "password", autocomplete: "new-password", oninput: e => m.password = e.target.value })),
+                field("Confirm password", h("input", { type: "password", autocomplete: "new-password", oninput: e => m.confirm = e.target.value })),
+            ] : null,
+            field("Login type", selectIn(m, "shell", shells),
+                helpText("“File access only” users can use shared folders but can't open a terminal.")),
+            field("User groups", groupPicker(m, isNew ? [] : [u.primaryGroup])),
+            isNew
+                ? field("Options", h("div", { class: "checks" },
+                    checkIn(m, "smb", "Allow Windows/Mac (SMB) file access"),
+                    checkIn(m, "home", "Create a home folder")))
+                : u.smb === "none"
+                    ? field("Win/Mac access", helpText("Not set up yet – use Change password and tick “SMB password” to enable it."))
+                    : field("Win/Mac access", checkIn(m, "smb", "Allow Windows/Mac (SMB) file access"))),
+        onSave: async () => {
+            if (isNew) {
+                if (m.password !== m.confirm) throw new Error("Passwords don't match.");
+                await NAS.createUser({ ...m, groups: [...m.groups] });
+                toast(`User ${m.name} created`);
+            } else {
+                await NAS.updateUser(u.name, { fullname: m.fullname, groups: [...m.groups], shell: m.shell },
+                    u, S.ids.groups.map(g => g.name), S.self);
+                if (u.smb !== "none" && m.smb !== (u.smb === "enabled")) await NAS.setSambaEnabled(u.name, m.smb);
+                toast(`User ${u.name} updated`);
+            }
+            await load("ids");
+        },
+    });
+}
+
+function passwordModal(u) {
+    const m = { password: "", confirm: "", linux: true, smb: true };
+    openModal({
+        title: `Change password – ${u.name}`, size: "small",
+        render: () => h("div", { class: "form" },
+            field("New password", h("input", { type: "password", autocomplete: "new-password", oninput: e => m.password = e.target.value })),
+            field("Confirm", h("input", { type: "password", autocomplete: "new-password", oninput: e => m.confirm = e.target.value })),
+            field("Apply to", h("div", { class: "checks" },
+                checkIn(m, "linux", "Login password"),
+                checkIn(m, "smb", u.smb === "none" ? "SMB password (also enables Win/Mac access)" : "SMB password")))),
+        onSave: async () => {
+            if (m.password !== m.confirm) throw new Error("Passwords don't match.");
+            if (!m.linux && !m.smb) throw new Error("Choose at least one password to change.");
+            if (m.linux) await NAS.setLinuxPassword(u.name, m.password);
+            if (m.smb) await NAS.setSambaPassword(u.name, m.password);
+            toast(`Password changed for ${u.name}`);
+            await load("ids");
+        },
+    });
+}
+
+function deleteUsers(names) {
+    const o = { home: false };
+    confirmModal(names.length > 1 ? `Delete ${names.length} users` : `Delete user ${names[0]}`,
+        `This removes ${names.join(", ")} and their SMB access. Shared folders are not deleted.`, "Delete",
+        async () => {
+            for (const n of names) { await NAS.deleteUser(n, o.home, S.self); S.sel.users.delete(n) }
+            toast(`Deleted ${names.join(", ")}`);
+            await load("ids");
+        },
+        checkIn(o, "home", "Also delete their home folders and all files in them"));
+}
+
+/* ----- Groups ----- */
+
+PAGES.groups = () => {
+    const head = pageHead("User Groups", "Give the same folder permissions to many users at once.");
+    if (!S.ids) return [head, errBanner("ids") || loading()];
+    const rows = S.ids.groups.filter(g => matches(S.q.groups, g.name, groupLabel(g.name)));
+    const sel = [...S.sel.groups].filter(n => S.ids.groups.some(g => g.name === n));
+    return [head, adminBanner(), errBanner("ids"),
+        h("div", { class: "panel" },
+            h("div", { class: "toolbar" },
+                btn("Create group", () => groupModal(), { kind: "primary", ic: "plus" }),
+                btn("Delete", () => deleteGroups(sel), { kind: "danger", ic: "trash", disabled: !sel.length }),
+                h("span", { class: "spacer" }), searchBox("groups", "Search groups")),
+            h("table", { class: "grid" },
+                h("thead", {}, h("tr", {}, selHeader("groups", rows.filter(g => g.name !== "sudo").map(g => g.name)),
+                    h("th", {}, "Group name"), h("th", {}, "GID"), h("th", {}, "Members"), h("th", {}))),
+                h("tbody", {}, rows.map(g => h("tr", { class: S.sel.groups.has(g.name) ? "sel" : "" },
+                    selCell("groups", g.name, g.name === "sudo"),
+                    h("td", {}, h("div", { class: "name" }, groupLabel(g.name)),
+                        g.name === "sudo" ? h("div", { class: "sub" }, "sudo – full admin rights")
+                            : g.primaryOf.length ? h("div", { class: "sub" }, `Personal group of ${g.primaryOf.join(", ")}`) : null),
+                    h("td", { class: "mono" }, g.gid),
+                    h("td", {}, h("div", { class: "tags" }, g.members.length ? g.members.map(m => badge(m)) : h("span", { class: "muted" }, "—"))),
+                    h("td", { class: "act" },
+                        iconBtn("edit", "Edit members", () => groupModal(g)),
+                        g.name !== "sudo" ? iconBtn("trash", "Delete", () => deleteGroups([g.name]), "danger") : null)))))),
+    ];
+};
+
+function groupModal(g) {
+    const isNew = !g;
+    const m = { name: g?.name || "", members: new Set(g?.members || []) };
+    openModal({
+        title: isNew ? "Create group" : `Edit group – ${groupLabel(g.name)}`,
+        saveLabel: isNew ? "Create" : "Save",
+        render: () => h("div", { class: "form" },
+            field("Group name", textIn(m, "name", { readOnly: !isNew, spellcheck: "false" })),
+            g?.name === "sudo" ? h("div", { class: "full banner warn" }, icon("warn"),
+                h("div", { class: "txt" }, "Members of this group have full administrator rights on the server.")) : null,
+            field("Members", S.ids.users.length ? h("div", { class: "pick" }, S.ids.users.map(u => h("label", { class: "check" },
+                h("input", { type: "checkbox", checked: m.members.has(u.name), onchange: e => e.target.checked ? m.members.add(u.name) : m.members.delete(u.name) }),
+                u.name, u.fullname ? h("span", { class: "muted" }, u.fullname) : null))) : helpText("No users yet."))),
+        onSave: async () => {
+            if (isNew) await NAS.createGroup(m.name, [...m.members]);
+            else await NAS.setGroupMembers(g.name, [...m.members], S.self);
+            toast(isNew ? `Group ${m.name} created` : `Group ${groupLabel(g.name)} updated`);
+            await load("ids");
+        },
+    });
+}
+
+function deleteGroups(names) {
+    confirmModal(names.length > 1 ? `Delete ${names.length} groups` : `Delete group ${names[0]}`,
+        `Delete ${names.join(", ")}? Users stay, but lose the permissions these groups gave them.`, "Delete",
+        async () => {
+            for (const n of names) { await NAS.deleteGroup(n); S.sel.groups.delete(n) }
+            toast(`Deleted ${names.join(", ")}`);
+            await load("ids");
+        });
+}
+
+/* ----- Shared folders ----- */
+
+const ACCESS_LABEL = { none: "No access", ro: "Read only", rw: "Read/Write", deny: "Deny" };
+
+function exportFor(path) {
+    return S.nfs?.exports.find(e => e.path === path.replace(/\/+$/, ""));
+}
+
+PAGES.shares = () => {
+    const head = pageHead("Shared Folders", "Folders shared over the network, and who can use them.");
+    if (!S.shares) {
+        const e = S.err.shares;
+        return [head, adminBanner(), e ? h("div", { class: "banner bad" }, icon("warn"), h("div", { class: "txt" },
+            S.admin === false ? "Shared folders can only be read with administrative access." : e)) : loading()];
+    }
+    const rows = S.shares.shares.filter(s => matches(S.q.shares, s.name, s.path, s.comment));
+    const sel = [...S.sel.shares].filter(n => S.shares.shares.some(s => s.name === n && s.source === "registry"));
+    return [head, adminBanner(), errBanner("shares"),
+        S.shares.registryEnabled ? null : h("div", { class: "banner warn" }, icon("warn"), h("div", { class: "txt" },
+            h("b", {}, "Shares created here won't be active. "), "Add ", h("code", {}, "include = registry"),
+            " to the [global] section of /etc/samba/smb.conf.")),
+        h("div", { class: "panel" },
+            h("div", { class: "toolbar" },
+                btn("Create shared folder", () => shareModal(), { kind: "primary", ic: "plus" }),
+                btn("Delete", () => deleteShares(sel), { kind: "danger", ic: "trash", disabled: !sel.length }),
+                btn("Calculate sizes", () => measureSizes(rows.map(s => s.path)), { ic: "refresh", disabled: !rows.some(s => s.path) || rows.every(s => S.sizes[s.path]?.state === "pending") }),
+                h("span", { class: "spacer" }), searchBox("shares", "Search folders")),
+            rows.length ? h("table", { class: "grid" },
+                h("thead", {}, h("tr", {}, selHeader("shares", rows.filter(s => s.source === "registry").map(s => s.name)),
+                    h("th", {}, "Folder name"), h("th", {}, "Path"), h("th", {}, "Size"), h("th", {}, "Access"), h("th", {}, "Features"), h("th", {}))),
+                h("tbody", {}, rows.map(s => {
+                    const editable = s.source === "registry";
+                    const rules = Object.keys(s.perms).length;
+                    return h("tr", { class: S.sel.shares.has(s.name) ? "sel" : "" },
+                        selCell("shares", s.name, !editable),
+                        h("td", {}, h("div", { class: "name" }, s.name), h("div", { class: "sub" }, s.comment || "—")),
+                        h("td", { class: "mono" }, s.path),
+                        sizeCell(s),
+                        h("td", {}, h("div", {}, `Everyone: ${ACCESS_LABEL[s.everyone]}`),
+                            rules ? h("div", { class: "sub" }, `${rules} user/group rule${rules > 1 ? "s" : ""}`) : null),
+                        h("td", {}, h("div", { class: "tags" },
+                            s.hidden ? badge("Hidden") : null,
+                            s.guest ? badge("Guest", "warn") : null,
+                            s.recycle ? badge("Recycle bin", "info") : null,
+                            s.timeMachine ? badge("Time Machine", "info") : null,
+                            exportFor(s.path) ? badge("NFS", "ok") : null,
+                            editable ? null : badge("smb.conf"))),
+                        h("td", { class: "act" }, editable ? [
+                            iconBtn("edit", "Edit", () => shareModal(s)),
+                            iconBtn("lock", "Edit permissions", () => shareModal(s, "perm")),
+                            iconBtn("trash", "Delete", () => deleteShares([s.name]), "danger"),
+                        ] : h("span", { class: "sub", title: "Defined directly in /etc/samba/smb.conf" }, "Read-only")));
+                }))
+            ) : h("div", { class: "empty" }, S.q.shares ? "No folders match." : "No shared folders yet.")),
+    ];
+};
+
+function suggestBase() {
+    const paths = (S.shares?.shares || []).map(s => s.path).filter(Boolean);
+    if (!paths.length) return "/srv";
+    const parent = p => p.replace(/\/[^/]+\/?$/, "") || "/";
+    const first = parent(paths[0]);
+    return paths.every(p => parent(p) === first) && first !== "/" ? first : "/srv";
+}
+
+function permMatrix(m, redraw) {
+    const f = m._filter;
+    const principals = [
+        ...S.ids.users.map(u => ({ id: u.name, label: u.name, sub: u.fullname, type: "User" })),
+        ...S.ids.groups.map(g => ({ id: `@${g.name}`, label: groupLabel(g.name), sub: g.name === "sudo" ? "sudo" : "", type: "Group" })),
+    ];
+    for (const id of Object.keys(m.perms))
+        if (!principals.some(p => p.id === id)) principals.push({ id, label: id.replace(/^@/, ""), sub: "no longer exists", type: id.startsWith("@") ? "Group" : "User" });
+    const shown = principals.filter(p => (f.type === "all" || p.type === f.type) && matches(f.q, p.label, p.sub));
+    const cell = (p, acc) => h("td", { class: "c" }, h("input", {
+        type: "checkbox", checked: m.perms[p.id] === acc, "aria-label": `${p.label}: ${ACCESS_LABEL[acc]}`,
+        onchange: e => { if (e.target.checked) m.perms[p.id] = acc; else delete m.perms[p.id]; redraw() },
+    }));
+    const evCell = acc => h("td", { class: "c" }, h("input", {
+        type: "radio", name: "everyone", checked: m.everyone === acc, "aria-label": `Everyone else: ${ACCESS_LABEL[acc]}`,
+        onchange: () => { m.everyone = acc; redraw() },
+    }));
+    return [
+        h("div", { class: "perm-filter" },
+            selectIn(f, "type", [["all", "Users and groups"], ["User", "Users"], ["Group", "Groups"]], redraw),
+            h("div", { class: "search" }, icon("search"),
+                h("input", { type: "search", placeholder: "Filter", value: f.q, "data-fk": "permq", oninput: e => { f.q = e.target.value; redraw(); const el = document.querySelector('[data-fk="permq"]'); el?.focus(); el?.setSelectionRange(f.q.length, f.q.length) } }))),
+        h("div", { class: "perm-wrap" }, h("table", { class: "perm" },
+            h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Type"),
+                h("th", { class: "c" }, "Read only"), h("th", { class: "c" }, "Read/Write"), h("th", { class: "c" }, "Deny"))),
+            h("tbody", {},
+                h("tr", { class: "everyone" }, h("td", {}, "Everyone else"), h("td", {}, h("span", { class: "muted" }, "all signed-in users")),
+                    evCell("ro"), evCell("rw"), h("td", { class: "c" }, h("label", { class: "check" },
+                        h("input", { type: "radio", name: "everyone", checked: m.everyone === "none", onchange: () => { m.everyone = "none"; redraw() } }), "No access"))),
+                shown.map(p => h("tr", {},
+                    h("td", {}, h("span", { class: "name" }, p.label), p.sub ? h("span", { class: "muted" }, "  ", p.sub) : null),
+                    h("td", {}, p.type), cell(p, "ro"), cell(p, "rw"), cell(p, "deny")))))),
+        h("div", { class: "checks" },
+            h("p", { class: "help" }, "Deny always wins. Read/Write beats Read only. The folder's Linux permissions must also allow access."),
+            checkIn(m, "guest", "Allow guest access (no password) – uses the “Everyone else” level")),
+    ];
+}
+
+/* ----- NFS server choice (kernel NFS or NFS-Ganesha), exports kept in sync for both ----- */
+
+const NFS_SERVERS = [
+    { id: "kernel", name: "Kernel NFS server", unit: "nfs-server.service", pkg: "nfs-kernel-server", desc: "Built into Linux. NFSv3 and NFSv4." },
+    { id: "ganesha", name: "NFS-Ganesha", unit: "nfs-ganesha.service", pkg: "nfs-ganesha", desc: "User-space server, configured under /etc/ganesha." },
+];
+const nfsName = id => NFS_SERVERS.find(x => x.id === id)?.name || "No NFS server";
+
+// One line for the share dialog's NFS tab.
+function nfsAppliesNote() {
+    const n = S.nfs;
+    if (!n?.servers) return null;
+    return h("p", { class: "help" }, n.active
+        ? `Applied to ${nfsName(n.active)} (running). Kept in sync for both NFS servers.`
+        : "No NFS server is running. Exports are saved for both servers and apply once one is started.");
+}
+
+function nfsServerPanel() {
+    const n = S.nfs;
+    if (!n?.servers) return null;
+    const g = n.ganesha;
+    const fileOf = id => id === "ganesha" ? g.file : n.file;
+    const other = n.primary === "ganesha" ? "kernel" : "ganesha";
+    const status = srv => !srv.supported ? badge("Unavailable in LXC", "bad") : !srv.installed ? badge("Not installed")
+        : srv.active ? badge("Running", "ok") : srv.masked ? badge("Masked") : badge("Stopped");
+    const busy = S.installing.size > 0 || S.nfsSwitching;
+    const syncBtn = () => btn("Sync now", () => act(() => NAS.saveNfs(n.exports), "NFS exports synced", "nfs"), { disabled: S.admin === false || busy });
+
+    let sync;
+    if (!g.configured)
+        sync = h("div", { class: "sub" }, `Exports are written to ${n.file}. Install NFS-Ganesha to also keep its configuration in sync.`);
+    else if (g.err)
+        sync = h("div", { class: "row" }, h("span", { class: "dot bad" }), h("span", {}, `Can't generate the other server's configuration: ${g.err}`));
+    else if (!g.included && n.primary === "kernel" && n.recommended === "ganesha")
+        sync = h("div", { class: "row" }, h("span", { class: "dot bad" }),
+            h("span", {}, `NFS-Ganesha isn't set up yet (${g.file} isn't included from ${g.conf}).`), syncBtn());
+    else
+        sync = h("div", { class: "row" }, h("span", { class: `dot ${g.inSync ? "ok" : "bad"}` }),
+            h("span", {}, g.inSync ? "In sync. " : `${nfsName(other)}'s configuration differs. `,
+                h("b", {}, `Primary: ${nfsName(n.primary)}`), n.active === n.primary ? " (running)" : "",
+                ` — exports are read from ${fileOf(n.primary)} and copied to ${fileOf(other)}.`),
+            g.inSync ? null : syncBtn());
+
+    return h("div", { class: "panel" },
+        h("div", { class: "panel-title" }, icon("nfs"), "NFS server", h("span", { class: "muted" }, " · only one can run at a time")),
+        n.env?.lxc ? h("div", { class: "panel-body" }, h("div", { class: "banner info" }, icon("info"), h("div", { class: "txt" },
+            h("b", {}, "Running in an LXC container. "), "The kernel NFS server can't run here, so NFS-Ganesha is used. ",
+            "Its exports are still written for the kernel server, in case this system moves to a VM or bare metal."))) : null,
+        h("table", { class: "grid" },
+            h("tbody", {}, NFS_SERVERS.map(x => {
+                const srv = n.servers[x.id];
+                const inUse = n.active === x.id;
+                return h("tr", { class: inUse ? "sel" : !srv.supported ? "off" : "" },
+                    h("td", {}, h("div", { class: "name" }, x.name, " ",
+                        inUse ? badge("In use", "info") : null, " ",
+                        n.recommended === x.id ? badge("Recommended", "ok") : null),
+                        h("div", { class: "sub" }, srv.supported ? `${x.desc} · ${x.unit}` : "Needs the host kernel's nfsd, which LXC containers can't use.")),
+                    h("td", {}, status(srv)),
+                    h("td", { class: "act" },
+                        !srv.supported || inUse ? null
+                            : !srv.installed
+                                ? btn(S.installing.has(x.pkg) ? "Installing…" : `Install ${x.pkg}`, () => installService({ unit: x.unit, pkg: x.pkg }),
+                                    { ic: "download", disabled: S.admin === false || busy })
+                                : btn(S.nfsSwitching === x.id ? "Switching…" : "Use this server", () => switchNfsModal(x.id),
+                                    { kind: "primary", disabled: S.admin === false || busy })));
+            }))),
+        h("div", { class: "panel-body" }, sync));
+}
+
+function switchNfsModal(id) {
+    const other = id === "kernel" ? "ganesha" : "kernel";
+    const otherOn = S.nfs?.servers[other]?.installed;
+    openModal({
+        title: `Use ${nfsName(id)}`, size: "small", saveLabel: "Switch",
+        render: () => h("div", {},
+            h("p", {}, `Both servers' configuration is brought up to date first, then:`),
+            h("ul", {},
+                otherOn ? h("li", {}, `${nfsName(other)} is stopped and disabled${other === "kernel" ? " (and masked, so it can't start alongside Ganesha)" : ""}.`) : null,
+                h("li", {}, `${nfsName(id)} is ${id === "kernel" ? "unmasked, " : ""}enabled and started.`)),
+            h("p", { class: "muted" }, "Connected NFS clients are interrupted briefly and may need to remount. If the new server doesn't start, the previous one is turned back on.")),
+        onSave: async () => {
+            S.nfsSwitching = id; render();
+            act(() => NAS.switchNfs(id), `NFS is now served by ${nfsName(id)}`, "nfs", "services")
+                .finally(() => { S.nfsSwitching = null; render() });
+        },
+    });
+}
+
+function nfsRules(m, redraw) {
+    if (!S.nfs) return h("div", { class: "banner bad" }, icon("warn"), h("div", { class: "txt" }, S.err.nfs || "NFS settings unavailable."));
+    return [
+        nfsAppliesNote(),
+        h("p", { class: "help" }, "Let Linux/Unix computers mount this folder over NFS. Clients are IP addresses, networks (192.168.1.0/24), hostnames or * for any."),
+        m.nfs.length ? h("table", { class: "perm" },
+            h("thead", {}, h("tr", {}, h("th", {}, "Client"), h("th", {}, "Permission"), h("th", {}, "Root access"), h("th", {}, "Insecure ports"), h("th", {}))),
+            h("tbody", {}, m.nfs.map((r, i) => h("tr", {},
+                h("td", {}, textIn(r, "host", { placeholder: "192.168.1.0/24", spellcheck: "false" })),
+                h("td", {}, h("select", { onchange: e => r.rw = e.target.value === "rw" },
+                    h("option", { value: "ro", selected: r.rw ? null : "" }, "Read only"),
+                    h("option", { value: "rw", selected: r.rw ? "" : null }, "Read/Write"))),
+                h("td", {}, selectIn(r, "squash", [["root_squash", "Map root to nobody"], ["no_root_squash", "Allow root"], ["all_squash", "Map everyone to nobody"]])),
+                h("td", { class: "c" }, h("input", { type: "checkbox", checked: r.insecure, "aria-label": "Allow insecure ports (needed by macOS)", onchange: e => r.insecure = e.target.checked })),
+                h("td", { class: "act" }, iconBtn("trash", "Remove client", () => { m.nfs.splice(i, 1); redraw() }, "danger")))))
+        ) : h("div", { class: "empty" }, "NFS is off for this folder."),
+        h("div", { class: "row" }, btn("Add client", () => { m.nfs.push({ host: "", rw: true, squash: "root_squash", insecure: false, extra: [] }); redraw() }, { ic: "plus" })),
+    ];
+}
+
+/* Folder picker: browses the server's directories (as root when admin access is on). */
+function browseFolder(start, onPick) {
+    const st = { path: "/", typed: "/", dirs: null, err: "", hidden: false };
+    let redraw = () => { }, token = 0;
+    const join = (p, d) => p === "/" ? `/${d}` : `${p}/${d}`;
+    const parent = p => { const i = p.lastIndexOf("/"); return i > 0 ? p.slice(0, i) : "/" }; // always shrinks, ends at "/"
+    const clean = p => (p || "").trim().replace(/\/+$/, "") || "/";
+
+    async function go(p, fallback = false) {
+        const my = ++token;
+        p = clean(p);
+        Object.assign(st, { path: p, typed: p, dirs: null, err: "" });
+        redraw();
+        for (;;) {
+            try {
+                const dirs = await NAS.listDirs(st.path, S.admin === true);
+                if (my === token) { st.dirs = dirs; redraw() }
+                return;
+            } catch (e) {
+                if (my !== token) return;
+                // On open, walk up to the nearest folder that exists.
+                if (fallback && st.path !== "/") { st.path = st.typed = parent(st.path); continue }
+                st.dirs = []; st.err = e.message; redraw();
+                return;
+            }
+        }
+    }
+
+    function crumbs() {
+        const parts = st.path.split("/").filter(Boolean);
+        const out = [h("button", { class: "linkbtn", type: "button", onclick: () => go("/") }, "/")];
+        parts.forEach((part, i) => {
+            if (i) out.push(h("span", { class: "muted" }, "/"));
+            out.push(h("button", { class: "linkbtn", type: "button", onclick: () => go("/" + parts.slice(0, i + 1).join("/")) }, part));
+        });
+        return h("div", { class: "crumbs" }, out);
+    }
+
+    openModal({
+        title: "Choose a folder", saveLabel: "Select folder",
+        render: draw => {
+            redraw = draw;
+            const shown = (st.dirs || []).filter(d => st.hidden || !d.startsWith("."));
+            return h("div", { class: "browser" },
+                h("div", { class: "pathrow" },
+                    iconBtn("up", "Parent folder", () => go(parent(st.path))),
+                    h("input", {
+                        type: "text", value: st.typed, spellcheck: "false", "aria-label": "Folder path",
+                        oninput: e => { st.typed = e.target.value },
+                        onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); go(st.typed) } },
+                    }),
+                    btn("Go", () => go(st.typed))),
+                crumbs(),
+                h("div", { class: "dirlist" },
+                    st.dirs === null ? h("div", { class: "muted pad" }, "Loading…")
+                        : st.err ? h("div", { class: "banner bad" }, icon("warn"), h("div", { class: "txt" }, st.err))
+                            : shown.length ? shown.map(d => h("button", { class: "dir", type: "button", title: join(st.path, d), onclick: () => go(join(st.path, d)) }, icon("folder"), h("span", {}, d)))
+                                : h("div", { class: "muted pad" }, "No subfolders.")),
+                h("div", { class: "row between" },
+                    checkIn(st, "hidden", "Show hidden folders", draw),
+                    h("span", { class: "help" }, "Selected: ", h("code", {}, st.path))),
+                S.admin === false ? helpText("Limited access: folders you can't read aren't listed.") : null);
+        },
+        onSave: async () => {
+            if (st.err) throw new Error("Choose a folder that exists.");
+            onPick(NAS.normPath(st.path)); // rejects system folders
+        },
+    });
+    go(start, true);
+}
+
+function shareModal(s, startTab) {
+    const isNew = !s;
+    const m = isNew
+        ? { name: "", comment: "", path: suggestBase() + "/", everyone: "none", perms: S.self ? { [S.self]: "rw" } : {}, guest: false, hidden: false, recycle: true, timeMachine: false, tmMaxSize: "", vfs: [], params: {} }
+        : { ...structuredClone({ ...s, params: undefined }), params: s.params };
+    m._filter = { type: "all", q: "" };
+    const folder = { create: true, group: "" };
+    const origExport = !isNew ? exportFor(s.path) : null;
+    m.nfs = structuredClone(origExport?.rules || []);
+    const origNfs = JSON.stringify(m.nfs);
+    let pathTouched = !isNew;
+
+    const tabs = [
+        {
+            id: "general", label: "General", render: () => h("div", { class: "form" },
+                field("Folder name", textIn(m, "name", {
+                    readOnly: !isNew, spellcheck: "false", "data-fk": "sharename",
+                    onedit: () => {
+                        if (pathTouched) return;
+                        m.path = `${suggestBase()}/${m.name}`;
+                        const p = document.querySelector('[data-fk="sharepath"]');
+                        if (p) p.value = m.path;
+                    },
+                }), isNew ? helpText("The name people see on the network. Can't be changed later.") : null),
+                field("Description", textIn(m, "comment")),
+                field("Path", h("div", { class: "pathrow" },
+                    textIn(m, "path", { spellcheck: "false", "data-fk": "sharepath", onedit: () => { pathTouched = true } }),
+                    btn("Browse…", () => browseFolder(m.path, p => {
+                        m.path = p; pathTouched = true;
+                        const el = document.querySelector('[data-fk="sharepath"]');
+                        if (el) el.value = p;
+                    }), { ic: "folder" }))),
+                isNew ? [
+                    field("", checkIn(folder, "create", "Create the folder if it doesn't exist")),
+                    field("Folder owner group", selectIn(folder, "group", [["", "Leave unchanged"], ...S.ids.groups.filter(g => g.name !== "sudo").map(g => [g.name, g.name])]),
+                        helpText("Gives this group read/write on disk (chgrp + chmod 2770). Recommended, so the permissions below actually work.")),
+                ] : null),
+        },
+        { id: "perm", label: "Permissions", render: redraw => permMatrix(m, redraw) },
+        {
+            id: "adv", label: "Advanced", render: redraw => h("div", { class: "form" },
+                field("Network browsing", checkIn(m, "hidden", "Hide this folder (users must type its name)")),
+                field("Recycle bin", checkIn(m, "recycle", "Keep deleted files in .recycle instead of deleting them")),
+                field("Time Machine", checkIn(m, "timeMachine", "Use as a Time Machine backup destination for Macs", redraw),
+                    m.timeMachine ? helpText("Also adds macOS compatibility (catia, fruit, streams_xattr).") : null),
+                m.timeMachine ? field("Backup size limit", textIn(m, "tmMaxSize", { placeholder: "e.g. 2T (empty = no limit)" })) : null),
+        },
+        { id: "nfs", label: "NFS", render: redraw => nfsRules(m, redraw) },
+    ];
+    if (startTab) { const t = tabs.find(x => x.id === startTab); tabs.splice(tabs.indexOf(t), 1); tabs.unshift(t) }
+
+    openModal({
+        title: isNew ? "Create shared folder" : `Edit shared folder – ${s.name}`, size: "wide", tabs,
+        saveLabel: isNew ? "Create" : "Save",
+        onSave: async () => {
+            const perms = m.perms;
+            await NAS.saveShare({ ...m, perms }, isNew, isNew ? folder : null);
+            const nfsChanged = JSON.stringify(m.nfs) !== origNfs || (origExport && NAS.normPath(m.path) !== origExport.path);
+            if (S.nfs && nfsChanged) {
+                const path = NAS.normPath(m.path);
+                const list = S.nfs.exports.filter(e => e !== origExport && e.path !== path);
+                if (m.nfs.length) list.push({ path, rules: m.nfs.map(r => ({ ...r, host: r.host.trim() })) });
+                try { await NAS.saveNfs(list) } catch (e) {
+                    await load("shares", "nfs");
+                    throw new Error(`Folder saved, but NFS failed: ${e.message}`);
+                }
+            }
+            toast(isNew ? `Shared folder ${m.name} created` : `Shared folder ${s.name} saved`);
+            await load("shares", "nfs");
+        },
+    });
+}
+
+function deleteShares(names) {
+    const o = { nfs: true };
+    const withNfs = names.map(n => S.shares.shares.find(s => s.name === n)).filter(s => s && exportFor(s.path));
+    confirmModal(names.length > 1 ? `Delete ${names.length} shared folders` : `Delete shared folder ${names[0]}`,
+        `Stop sharing ${names.join(", ")}? The folders and their files stay on disk.`, "Stop sharing",
+        async () => {
+            for (const n of names) { await NAS.deleteShare(n); S.sel.shares.delete(n) }
+            if (o.nfs && withNfs.length) await NAS.saveNfs(S.nfs.exports.filter(e => !withNfs.some(s => exportFor(s.path) === e)));
+            toast(`Stopped sharing ${names.join(", ")}`);
+            await load("shares", "nfs");
+        },
+        withNfs.length ? checkIn(o, "nfs", "Also remove their NFS exports") : null);
+}
+
+/* ----- SMB / NFS / services ----- */
+
+function installService(s) {
+    openModal({
+        title: `Install ${s.pkg}`, size: "small", saveLabel: "Install",
+        render: () => h("p", {}, `This installs the ${s.pkg} package (and anything it needs) from your configured package sources. ` +
+            "On Ubuntu the service usually starts automatically once installed."),
+        onSave: async () => {
+            S.installing.add(s.pkg); render();
+            // Not awaited: the dialog closes and progress shows in the service row.
+            act(() => NAS.installService(s.unit), `${s.pkg} installed`, "services", "shares", "nfs")
+                .finally(() => { S.installing.delete(s.pkg); render() });
+        },
+    });
+}
+
+function serviceCard(units) {
+    if (!S.services) return h("div", { class: "panel" }, errBanner("services") || loading());
+    const list = S.services.filter(s => units.includes(s.key));
+    return h("div", { class: "panel" },
+        h("div", { class: "panel-title" }, icon("power"), "Services"),
+        h("table", { class: "grid" },
+            h("thead", {}, h("tr", {}, h("th", {}, "Service"), h("th", {}, "Status"), h("th", {}, "Enabled"), h("th", {}))),
+            h("tbody", {}, list.map(s => h("tr", {},
+                h("td", {}, h("div", { class: "name" }, s.label), h("div", { class: "sub" }, `${s.desc} · ${s.unit}`),
+                    s.alternatives?.length ? h("div", { class: "sub" }, `Also present: ${s.alternatives.join(", ")}`) : null),
+                h("td", {}, !s.installed ? badge("Not installed") : s.enabled === "masked"
+                    ? h("span", { title: `${s.unit} is masked (deliberately disabled). Unmask it with: systemctl unmask ${s.unit}` }, badge("Masked", "bad"))
+                    : h("span", { class: "row" }, h("span", { class: `dot ${s.active === "active" ? "ok" : s.active === "failed" ? "bad" : ""}` }),
+                        s.active === "active" ? "Running" : s.active === "failed" ? "Failed" : "Stopped")),
+                h("td", {}, s.installed ? switchIn(s.enabled === "enabled", on =>
+                    act(() => NAS.serviceAction(s.unit, on ? "enable" : "disable"), `${s.label} ${on ? "enabled" : "disabled"}`, "services"),
+                    S.admin === false || s.enabled === "masked" || s.enabled === "static") : null),
+                h("td", { class: "act" }, !s.installed ? (s.pkg ? btn(S.installing.has(s.pkg) ? "Installing…" : `Install ${s.pkg}`, () => installService(s),
+                    { kind: "primary", ic: "download", disabled: S.admin === false || S.installing.size > 0 }) : null)
+                    : s.enabled !== "masked" ? [
+                    s.active === "active"
+                        ? btn("Stop", () => act(() => NAS.serviceAction(s.unit, "stop"), `${s.label} stopped`, "services"), { disabled: S.admin === false })
+                        : btn("Start", () => act(() => NAS.serviceAction(s.unit, "start"), `${s.label} started`, "services"), { disabled: S.admin === false }),
+                    " ",
+                    btn("Restart", () => act(() => NAS.serviceAction(s.unit, "restart"), `${s.label} restarted`, "services"), { disabled: S.admin === false || s.active !== "active" }),
+                ] : null))))));
+}
+
+PAGES.smb = () => {
+    const shares = S.shares?.shares || [];
+    return [
+        pageHead("Win/Mac (SMB)", "Windows, macOS and Linux connect to shared folders over SMB."),
+        adminBanner(),
+        serviceCard(["smbd.service", "nmbd.service", "avahi-daemon.service", "wsdd.service"]),
+        h("div", { class: "panel" },
+            h("div", { class: "panel-title" }, icon("info"), "How to connect"),
+            h("div", { class: "panel-body" },
+                h("p", {}, h("b", {}, "Windows: "), "File Explorer → address bar → ", h("code", {}, `\\\\${location.hostname}\\<folder>`)),
+                h("p", {}, h("b", {}, "macOS: "), "Finder → Go → Connect to Server → ", h("code", {}, `smb://${location.hostname}/<folder>`)),
+                h("p", { class: "muted" }, `${shares.length} shared folder${shares.length === 1 ? "" : "s"}. Users need an SMB password – set it under Users → Change password.`),
+                btn("Manage shared folders", () => cockpit.location.go(["shares"]), { ic: "folder" }))),
+    ];
+};
+
+PAGES.nfs = () => {
+    const head = pageHead("NFS", "Exports for Linux/Unix clients. Edit a shared folder's NFS tab to change its clients.");
+    const n = S.nfs;
+    return [head, adminBanner(), errBanner("nfs"),
+        nfsServerPanel(),
+        n ? h("div", { class: "panel" },
+            h("div", { class: "panel-title" }, icon("nfs"), "Exports managed here", h("span", { class: "muted" }, ` · ${n.file}${n.ganesha?.configured ? ` + ${n.ganesha.file}` : ""}`)),
+            n.exports.length ? h("table", { class: "grid" },
+                h("thead", {}, h("tr", {}, h("th", {}, "Path"), h("th", {}, "Shared folder"), h("th", {}, "Clients"), h("th", {}))),
+                h("tbody", {}, n.exports.map(e => {
+                    const share = S.shares?.shares.find(s => s.path.replace(/\/+$/, "") === e.path && s.source === "registry");
+                    return h("tr", {},
+                        h("td", { class: "mono" }, e.path),
+                        h("td", {}, share ? share.name : h("span", { class: "muted" }, "—")),
+                        h("td", {}, h("div", { class: "tags" }, e.rules.map(r => badge(`${r.host} · ${r.rw ? "RW" : "RO"}${r.squash === "no_root_squash" ? " · root" : ""}`, r.rw ? "info" : "")))),
+                        h("td", { class: "act" },
+                            share ? iconBtn("edit", "Edit", () => shareModal(share, "nfs")) : null,
+                            iconBtn("trash", "Remove export", () => confirmModal("Remove NFS export", `Stop exporting ${e.path} over NFS?`, "Remove",
+                                async () => { await NAS.saveNfs(n.exports.filter(x => x !== e)); toast("Export removed"); await load("nfs") }), "danger")));
+                }))
+            ) : h("div", { class: "empty" }, "No NFS exports yet. Open a shared folder and use its NFS tab.")) : null,
+        n && n.ganeshaSystem?.length ? h("div", { class: "panel" },
+            h("div", { class: "panel-title" }, `Other exports (${n.ganesha.conf}, read-only, NFS-Ganesha only)`),
+            h("table", { class: "grid" }, h("tbody", {}, n.ganeshaSystem.map(e => h("tr", {},
+                h("td", { class: "mono" }, e.path),
+                h("td", {}, h("div", { class: "tags" }, e.rules.length ? e.rules.map(r => badge(`${r.host} · ${r.rw ? "RW" : "RO"}`)) : h("span", { class: "muted" }, "no client access")))))))) : null,
+        n && n.system.length ? h("div", { class: "panel" },
+            h("div", { class: "panel-title" }, "Other exports (/etc/exports, read-only, kernel NFS only)"),
+            h("table", { class: "grid" }, h("tbody", {}, n.system.map(e => h("tr", {},
+                h("td", { class: "mono" }, e.path),
+                h("td", {}, h("div", { class: "tags" }, e.rules.map(r => badge(`${r.host} · ${r.rw ? "RW" : "RO"}`))))))))) : null,
+    ];
+};
+
+PAGES.services = () => [
+    pageHead("Service Status", "File-sharing services on this server."),
+    adminBanner(),
+    serviceCard(NAS_SERVICE_UNITS),
+];
+const NAS_SERVICE_UNITS = ["smbd.service", "nmbd.service", "nfs-server.service", "avahi-daemon.service", "wsdd.service"];
+
+/* ---------------- boot ---------------- */
+
+function applyTheme() {
+    let style = "auto";
+    try { style = localStorage.getItem("shell:style") || "auto" } catch (_) { }
+    const dark = style === "dark" || (style === "auto" && matchMedia("(prefers-color-scheme: dark)").matches);
+    document.documentElement.classList.toggle("dark", dark);
+}
+
+function route() {
+    const p = cockpit.location.path[0];
+    S.page = PAGES[p] ? p : "overview";
+    render();
+}
+
+function watchSuperuser() {
+    try {
+        const proxy = cockpit.dbus(null, { bus: "internal" }).proxy("cockpit.Superuser", "/superuser");
+        const update = () => {
+            const was = S.admin;
+            S.admin = proxy.Current === "init" ? null : proxy.Current !== "none";
+            if (was !== S.admin) load();
+        };
+        proxy.wait(update);
+        proxy.addEventListener("changed", update);
+    } catch (e) {
+        console.warn("superuser state unavailable", e);
+        load();
+    }
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+    applyTheme();
+    window.addEventListener("storage", applyTheme);
+    matchMedia("(prefers-color-scheme: dark)").addEventListener("change", applyTheme);
+    cockpit.addEventListener("locationchanged", route);
+    cockpit.user().then(u => { S.self = u.name; render() });
+    route();
+    watchSuperuser();
+    load();
+});

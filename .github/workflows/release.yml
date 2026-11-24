@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check syntax
+        run: |
+          for f in src/*.js; do node --check "$f"; done
+          python3 -m json.tool src/manifest.json > /dev/null
+          sh -n install.sh
+          bash -n scripts/deploy.sh
+
+      - name: Work out version
+        id: ver
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then v="${GITHUB_REF_NAME#v}"; else v="0.0.0~git$(date +%Y%m%d).${GITHUB_SHA::7}"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Build .deb and tarball
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          pkg=cockpit-storage-console
+          root="build/${pkg}_${VERSION}_all"
+          umask 022
+          install -d -m 0755 "$root/DEBIAN" "$root/usr/share/cockpit/storage-console" "$root/usr/share/doc/$pkg"
+          install -m 0644 src/* "$root/usr/share/cockpit/storage-console/"
+          install -m 0644 LICENSE README.md "$root/usr/share/doc/$pkg/"
+          cat > "$root/DEBIAN/control" <<EOF
+          Package: $pkg
+          Version: $VERSION
+          Section: admin
+          Priority: optional
+          Architecture: all
+          Depends: cockpit-bridge (>= 300)
+          Recommends: cockpit, samba
+          Suggests: nfs-kernel-server | nfs-ganesha, avahi-daemon, wsdd-server | wsdd
+          Maintainer: rzv1dk <rzv1dk@users.noreply.github.com>
+          Homepage: https://github.com/${{ github.repository }}
+          Description: Cockpit plugin for NAS users, groups and shared folders
+           Storage Console manages local users and groups, Samba (SMB) shared
+           folders with per-user permissions and Time Machine, NFS exports for
+           the kernel NFS server and NFS-Ganesha, and file-sharing services.
+          EOF
+          dpkg-deb --root-owner-group --build "$root" "build/${pkg}_${VERSION}_all.deb"
+          tar -C src --transform "s,^\.,storage-console," -czf "build/${pkg}-${VERSION}.tar.gz" .
+          # install.sh pinned to this release (for .../releases/latest/download/install.sh)
+          ref="${GITHUB_REF_NAME}"; [[ "$GITHUB_REF" == refs/tags/v* ]] || ref="${GITHUB_SHA}"
+          sed 's/^REF="main" .*$/REF="'"$ref"'"/' install.sh > build/install.sh
+          grep -q "^REF=\"$ref\"$" build/install.sh
+          (cd build && sha256sum *.deb *.tar.gz install.sh > SHA256SUMS)
+          ls -l build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: |
+            build/*.deb
+            build/*.tar.gz
+            build/install.sh
+            build/SHA256SUMS
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" build/*.deb build/*.tar.gz build/install.sh build/SHA256SUMS \
+            --title "Storage Console $GITHUB_REF_NAME" --generate-notes

@@ -1,0 +1,758 @@
+/* Storage Console – system layer.
+ *
+ * Every privileged action is an argv array passed to cockpit.spawn (never a
+ * shell string), runs with superuser:"require" so it fails loudly instead of
+ * half-succeeding, and every name/path is validated before use.
+ */
+"use strict";
+
+const NAS = (() => {
+    const NFS_FILE = "/etc/exports.d/storage-console.exports";
+    const UID_MIN = 1000, UID_MAX = 59999;
+
+    /* ---------- process helpers ---------- */
+
+    function run(argv, { input, admin = true, environ } = {}) {
+        return new Promise((resolve, reject) => {
+            const opts = { err: "message" };
+            if (admin) opts.superuser = "require";
+            if (environ) opts.environ = environ;
+            const proc = cockpit.spawn(argv, opts);
+            proc.then(out => resolve(out), ex => {
+                const msg = (ex && (ex.message || ex.problem)) || String(ex);
+                const err = new Error(`${argv[0]}: ${msg}`.trim());
+                err.exitStatus = ex && ex.exit_status;
+                reject(err);
+            });
+            if (input !== undefined) proc.input(input);
+        });
+    }
+    const tryRun = (argv, opts) => run(argv, opts).catch(() => "");
+
+    function readFile(path, admin = false) {
+        const f = cockpit.file(path, admin ? { superuser: "require" } : {});
+        return f.read().finally(() => f.close());
+    }
+    function writeFile(path, content) {
+        const f = cockpit.file(path, { superuser: "require" });
+        return f.replace(content).finally(() => f.close());
+    }
+
+    /* ---------- validation ---------- */
+
+    const NAME_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
+    const SHARE_RE = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,79}$/;
+    const RESERVED_SHARES = ["global", "homes", "printers", "print$", "ipc$"];
+    const SYSTEM_DIRS = ["/", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc",
+        "/root", "/run", "/sbin", "/sys", "/usr", "/var", "/var/lib", "/var/log"];
+    const HOST_RE = /^[A-Za-z0-9.*?:/\[\]_-]{1,255}$/;
+    const SHELLS = { "/usr/sbin/nologin": "File access only (no shell)", "/bin/bash": "Shell login (bash)" };
+
+    function fail(msg) { throw new Error(msg) }
+    function checkName(n, what = "Name") {
+        if (!NAME_RE.test(n))
+            fail(`${what} must start with a lowercase letter or "_" and contain only a–z, 0–9, "_" or "-" (max 32).`);
+    }
+    function checkPassword(p) {
+        if (!p) fail("Password cannot be empty.");
+        if (/[\0\n\r]/.test(p)) fail("Password cannot contain line breaks.");
+    }
+    function checkText(t, what) {
+        if (/[\0\n\r:,]/.test(t)) fail(`${what} cannot contain line breaks, ":" or ",".`);
+    }
+    function checkShareName(n) {
+        if (!SHARE_RE.test(n)) fail("Folder name must start with a letter or digit and use only letters, digits, spaces, . _ -");
+        if (RESERVED_SHARES.includes(n.toLowerCase())) fail(`"${n}" is a reserved name.`);
+    }
+    function normPath(p) {
+        p = (p || "").trim().replace(/\/+$/, "") || "/";
+        if (!p.startsWith("/") || /[\0\n\r"]/.test(p) || p.split("/").includes(".."))
+            fail("Path must be absolute, without '..', quotes or line breaks.");
+        if (SYSTEM_DIRS.includes(p)) fail(`Refusing to share system directory ${p}.`);
+        return p;
+    }
+
+    /* ---------- users & groups ---------- */
+
+    function parseColon(text) {
+        return text.split("\n").filter(Boolean).map(l => l.split(":"));
+    }
+
+    async function loadIdentities() {
+        const [pw, gr, smb] = await Promise.all([
+            run(["getent", "passwd"], { admin: false }),
+            run(["getent", "group"], { admin: false }),
+            tryRun(["pdbedit", "-L", "-w"]),
+        ]);
+        const smbState = {};
+        for (const f of parseColon(smb))
+            if (f.length > 4) smbState[f[0]] = /D/.test(f[4]) ? "disabled" : "enabled";
+
+        const groupsByGid = {}, allGroups = [];
+        for (const f of parseColon(gr)) {
+            const g = { name: f[0], gid: +f[2], members: (f[3] || "").split(",").filter(Boolean), primaryOf: [] };
+            groupsByGid[g.gid] = g;
+            allGroups.push(g);
+        }
+        const users = [];
+        for (const f of parseColon(pw)) {
+            const uid = +f[2];
+            if (uid < UID_MIN || uid > UID_MAX) continue;
+            const primary = groupsByGid[+f[3]];
+            const u = {
+                name: f[0], uid, gid: +f[3], fullname: (f[4] || "").split(",")[0],
+                home: f[5], shell: f[6], smb: smbState[f[0]] || "none",
+                primaryGroup: primary ? primary.name : String(f[3]),
+                groups: allGroups.filter(g => g.members.includes(f[0])).map(g => g.name),
+            };
+            if (primary) primary.primaryOf.push(u.name);
+            users.push(u);
+        }
+        // Groups shown in the UI: regular groups, plus sudo as "administrators".
+        const groups = allGroups.filter(g => (g.gid >= UID_MIN && g.gid <= UID_MAX) || g.name === "sudo");
+        users.sort((a, b) => a.name.localeCompare(b.name));
+        groups.sort((a, b) => (a.name === "sudo" ? -1 : b.name === "sudo" ? 1 : a.name.localeCompare(b.name)));
+        return { users, groups };
+    }
+
+    async function setLinuxPassword(name, pw) {
+        checkName(name, "Username"); checkPassword(pw);
+        await run(["chpasswd"], { input: `${name}:${pw}\n` });
+    }
+    async function setSambaPassword(name, pw) {
+        checkName(name, "Username"); checkPassword(pw);
+        await run(["smbpasswd", "-a", "-s", name], { input: `${pw}\n${pw}\n` });
+        await run(["smbpasswd", "-e", name]);
+    }
+    async function setSambaEnabled(name, on) {
+        checkName(name, "Username");
+        await run(["smbpasswd", on ? "-e" : "-d", name]);
+    }
+
+    async function createUser({ name, fullname = "", password, groups = [], shell, smb, home = true }) {
+        checkName(name, "Username"); checkPassword(password); checkText(fullname, "Full name");
+        if (!SHELLS[shell]) fail("Unknown login type.");
+        groups.forEach(g => checkName(g, "Group"));
+        const argv = ["useradd", home ? "--create-home" : "--no-create-home", "--user-group",
+            "--shell", shell, "--comment", fullname];
+        if (groups.length) argv.push("--groups", groups.join(","));
+        argv.push("--", name);
+        await run(argv);
+        try {
+            await setLinuxPassword(name, password);
+            if (smb) await setSambaPassword(name, password);
+        } catch (e) {
+            throw new Error(`User ${name} was created, but setting the password failed: ${e.message}`);
+        }
+    }
+
+    // `managed` = the groups the UI shows; memberships outside it are preserved.
+    async function updateUser(name, { fullname, groups, shell }, current, managed, self) {
+        checkName(name, "Username"); checkText(fullname, "Full name");
+        if (!SHELLS[shell] && shell !== current.shell) fail("Unknown login type.");
+        groups.forEach(g => checkName(g, "Group"));
+        if (name === self && current.groups.includes("sudo") && !groups.includes("sudo"))
+            fail("You can't remove your own administrator rights from here – you would lock yourself out.");
+        const keep = current.groups.filter(g => !managed.includes(g));
+        const finalGroups = [...new Set([...keep, ...groups])].filter(g => g !== current.primaryGroup);
+        const argv = ["usermod", "--comment", fullname, "--groups", finalGroups.join(",")];
+        if (shell !== current.shell) argv.push("--shell", shell);
+        argv.push("--", name);
+        await run(argv);
+    }
+
+    async function deleteUser(name, removeHome, self) {
+        checkName(name, "Username");
+        if (name === self) fail("You can't delete the account you are logged in with.");
+        await tryRun(["smbpasswd", "-x", name]);
+        await run(["userdel", ...(removeHome ? ["--remove"] : []), "--", name]);
+    }
+
+    async function createGroup(name, members) {
+        checkName(name, "Group name");
+        await run(["groupadd", "--", name]);
+        if (members.length) await setGroupMembers(name, members);
+    }
+    async function setGroupMembers(name, members, self) {
+        checkName(name, "Group name");
+        members.forEach(m => checkName(m, "Username"));
+        if (name === "sudo" && self && !members.includes(self))
+            fail("You can't remove yourself from administrators – you would lock yourself out.");
+        await run(["gpasswd", "-M", members.join(","), name]);
+    }
+    async function deleteGroup(name) {
+        checkName(name, "Group name");
+        if (name === "sudo") fail("The administrators group can't be deleted.");
+        await run(["groupdel", "--", name]);
+    }
+
+    /* ---------- Samba shared folders (registry via `net conf`) ---------- */
+
+    const truthy = v => /^(yes|true|1|on)$/i.test((v || "").trim());
+    const splitList = v => (v || "").split(/[\s,]+/).filter(Boolean);
+    const normPrincipal = p => p.replace(/^[@+&]+/, "@");
+
+    function parseIni(text) {
+        const out = [];
+        let cur = null;
+        for (const raw of text.split("\n")) {
+            const l = raw.trim();
+            if (!l || l[0] === "#" || l[0] === ";") continue;
+            const m = l.match(/^\[(.+)\]$/);
+            if (m) { cur = { name: m[1], params: {} }; out.push(cur); continue }
+            const i = l.indexOf("=");
+            if (cur && i > 0) cur.params[l.slice(0, i).trim().toLowerCase()] = l.slice(i + 1).trim();
+        }
+        return out;
+    }
+
+    function shareFromParams(name, p, source) {
+        const ro = p["read only"] !== undefined ? truthy(p["read only"])
+            : ["writeable", "writable", "write ok"].some(k => p[k] !== undefined) ? !truthy(p.writeable ?? p.writable ?? p["write ok"])
+                : true;
+        const valid = splitList(p["valid users"]).map(normPrincipal);
+        const readL = splitList(p["read list"]).map(normPrincipal);
+        const writeL = splitList(p["write list"]).map(normPrincipal);
+        const deny = splitList(p["invalid users"]).map(normPrincipal);
+        const everyone = valid.length ? "none" : ro ? "ro" : "rw";
+        const perms = {};
+        for (const x of new Set([...valid, ...readL, ...writeL, ...deny])) {
+            if (deny.includes(x)) perms[x] = "deny";
+            else if (valid.length && !valid.includes(x)) continue;
+            else if (writeL.includes(x) || (!ro && !readL.includes(x))) perms[x] = "rw";
+            else perms[x] = "ro";
+        }
+        const vfs = splitList(p["vfs objects"]);
+        return {
+            name, source, params: p,
+            path: p.path || "", comment: p.comment || "",
+            everyone, perms,
+            guest: truthy(p["guest ok"] ?? p.public),
+            hidden: (p.browseable ?? p.browsable) !== undefined && !truthy(p.browseable ?? p.browsable),
+            recycle: vfs.includes("recycle"),
+            timeMachine: truthy(p["fruit:time machine"]),
+            tmMaxSize: p["fruit:time machine max size"] || "",
+            vfs,
+        };
+    }
+
+    async function loadShares() {
+        const [reg, conf] = await Promise.all([
+            run(["net", "conf", "list"]).catch(e => { e.registry = true; throw e }),
+            readFile("/etc/samba/smb.conf").catch(() => ""),
+        ]);
+        const registry = parseIni(reg).filter(s => s.name.toLowerCase() !== "global")
+            .map(s => shareFromParams(s.name, s.params, "registry"));
+        const fileShares = parseIni(conf || "").filter(s => !["global", "homes", "printers", "print$"].includes(s.name.toLowerCase()))
+            .map(s => shareFromParams(s.name, s.params, "file"));
+        const registryEnabled = /^\s*(include\s*=\s*registry|config backend\s*=\s*registry|registry shares\s*=\s*yes)/im.test(conf || "");
+        const shares = [...registry, ...fileShares.filter(f => !registry.some(r => r.name.toLowerCase() === f.name.toLowerCase()))];
+        shares.sort((a, b) => a.name.localeCompare(b.name));
+        return { shares, registryEnabled };
+    }
+
+    const MANAGED_VFS = ["catia", "fruit", "streams_xattr", "recycle"];
+
+    async function saveShare(s, isNew, folder) {
+        checkShareName(s.name);
+        const path = normPath(s.path);
+        checkText(s.comment, "Description");
+        const ro = [], rw = [], deny = [];
+        for (const [who, acc] of Object.entries(s.perms)) {
+            checkName(who.replace(/^@/, ""), "User/group");
+            ({ ro, rw, deny })[acc]?.push(who);
+        }
+        if (s.everyone === "none" && !ro.length && !rw.length)
+            fail("Nobody would have access. Give at least one user or group Read or Read/Write, or allow everyone.");
+        if (s.tmMaxSize && !/^\d+(\.\d+)?\s*[KMGT]?B?$/i.test(s.tmMaxSize)) fail("Time Machine size must look like 500G or 2T.");
+
+        if (folder && folder.create) {
+            await run(["mkdir", "-p", "--", path]);
+            if (folder.group) {
+                checkName(folder.group, "Group");
+                await run(["chgrp", "--", folder.group, path]);
+                await run(["chmod", "2770", "--", path]);
+            }
+        } else {
+            await run(["test", "-d", path], { admin: false }).catch(() => fail(`Folder ${path} does not exist.`));
+        }
+
+        const set = {
+            path, comment: s.comment || null,
+            "read only": s.everyone === "rw" ? "no" : "yes",
+            "guest ok": s.guest ? "yes" : "no",
+            browseable: s.hidden ? "no" : "yes",
+            "valid users": s.everyone === "none" ? [...ro, ...rw].join(" ") : null,
+            "write list": s.everyone !== "rw" && rw.length ? rw.join(" ") : null,
+            "read list": s.everyone === "rw" && ro.length ? ro.join(" ") : null,
+            "invalid users": deny.length ? deny.join(" ") : null,
+            "fruit:time machine": s.timeMachine ? "yes" : null,
+            "fruit:time machine max size": s.timeMachine && s.tmMaxSize ? s.tmMaxSize.toUpperCase().replace(/\s/g, "") : null,
+            "recycle:repository": s.recycle ? ".recycle/%U" : null,
+            "recycle:keeptree": s.recycle ? "yes" : null,
+            "recycle:versions": s.recycle ? "yes" : null,
+            "recycle:touch": s.recycle ? "yes" : null,
+            // legacy aliases we normalise away
+            writeable: null, writable: null, "write ok": null, public: null, browsable: null,
+        };
+        const others = (s.vfs || []).filter(v => !MANAGED_VFS.includes(v));
+        const vfs = [...(s.timeMachine ? ["catia", "fruit", "streams_xattr"] : []), ...others, ...(s.recycle ? ["recycle"] : [])];
+        set["vfs objects"] = vfs.length ? vfs.join(" ") : null;
+
+        const existing = (s.params) || {};
+        if (isNew) await run(["net", "conf", "addshare", s.name, path, "writeable=N", "guest_ok=N"]);
+        for (const [k, v] of Object.entries(set)) {
+            if (v === null) {
+                if (!isNew && existing[k] !== undefined) await run(["net", "conf", "delparm", s.name, k]);
+            } else if (isNew || existing[k] !== v) {
+                await run(["net", "conf", "setparm", s.name, k, v]);
+            }
+        }
+        await tryRun(["smbcontrol", "smbd", "reload-config"]);
+    }
+
+    async function deleteShare(name) {
+        checkShareName(name);
+        await tryRun(["smbcontrol", "smbd", "close-share", name]);
+        await run(["net", "conf", "delshare", name]);
+        await tryRun(["smbcontrol", "smbd", "reload-config"]);
+    }
+
+    /* ---------- NFS (own file in /etc/exports.d, validated + rolled back) ---------- */
+
+    function parseExports(text) {
+        const out = [];
+        for (const raw of (text || "").split("\n")) {
+            const l = raw.replace(/#.*/, "").trim();
+            if (!l) continue;
+            const m = l.match(/^("([^"]+)"|(\S+))\s*(.*)$/);
+            if (!m) continue;
+            const rules = [];
+            for (const tok of m[4].split(/\s+/).filter(Boolean)) {
+                const t = tok.match(/^([^(]*)(?:\((.*)\))?$/);
+                const opts = (t[2] || "").split(",").filter(Boolean);
+                rules.push({
+                    host: t[1] || "*",
+                    rw: opts.includes("rw"),
+                    squash: opts.find(o => /^(no_root|root|all)_squash$/.test(o)) || "root_squash",
+                    insecure: opts.includes("insecure"),
+                    extra: opts.filter(o => !/^(rw|ro|sync|async|no_subtree_check|subtree_check|insecure|secure|(no_root|root|all)_squash)$/.test(o)),
+                });
+            }
+            out.push({ path: m[2] || m[3], rules });
+        }
+        return out;
+    }
+
+    function formatExports(list) {
+        const lines = ["# Managed by Storage Console (Cockpit). Edits here may be overwritten."];
+        for (const e of list) {
+            const path = normPath(e.path);
+            if (!e.rules.length) continue;
+            const rules = e.rules.map(r => {
+                if (!HOST_RE.test(r.host)) fail(`Invalid NFS client "${r.host}".`);
+                const opts = [r.rw ? "rw" : "ro", "sync", "no_subtree_check", r.squash, ...(r.insecure ? ["insecure"] : []), ...(r.extra || [])];
+                return `${r.host}(${opts.join(",")})`;
+            });
+            lines.push(`"${path}" ${rules.join(" ")}`);
+        }
+        return lines.join("\n") + "\n";
+    }
+
+    /* One list of exports, kept in sync for both NFS servers:
+     *   kernel NFS  -> NFS_FILE (exports(5) format), applied with exportfs
+     *   NFS-Ganesha -> GANESHA_FILE (EXPORT blocks), %include'd from ganesha.conf, applied with SIGHUP
+     * Both files are rewritten on every save; only the running server is reloaded. */
+    const GANESHA_CONF = "/etc/ganesha/ganesha.conf";
+    const GANESHA_FILE = "/etc/ganesha/storage-console.conf";
+    const GANESHA_LOG = "/var/log/ganesha/ganesha.log";
+    const GANESHA_INCLUDE_RE = /^\s*%include\s+"?\/etc\/ganesha\/storage-console\.conf"?\s*$/m;
+    const NFS_UNITS = { kernel: "nfs-server.service", ganesha: "nfs-ganesha.service" };
+    const KERNEL_UNITS = ["nfs-server.service", "nfs-kernel-server.service"];
+    const NFS_NAMES = { kernel: "the kernel NFS server", ganesha: "NFS-Ganesha" };
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+    // Export_Id per path from our previous file, so ids stay stable across saves
+    // (clients' file handles include the export id).
+    function ganeshaIds(text) {
+        const ids = {};
+        for (const e of exportsFromGanesha(text, "")) if (Number.isInteger(e.id)) ids[e.path] = e.id;
+        return ids;
+    }
+
+    function formatGanesha(list, prevText, mainText) {
+        const prev = ganeshaIds(prevText);
+        const used = new Set([...(mainText || "").matchAll(/Export_Id\s*=\s*(\d+)/gi)].map(m => +m[1]));
+        const entries = list.filter(e => e.rules.length).map(e => ({ path: normPath(e.path), rules: e.rules }));
+        for (const e of entries) if (prev[e.path] !== undefined && !used.has(prev[e.path])) { e.id = prev[e.path]; used.add(e.id) }
+        let next = 1000;
+        for (const e of entries) if (e.id === undefined) { while (used.has(next)) next++; e.id = next; used.add(next) }
+        const out = [`# Managed by Storage Console (Cockpit), kept in sync with ${NFS_FILE}.`,
+            "# Edits here will be overwritten. Included from " + GANESHA_CONF + ".", ""];
+        for (const e of entries) {
+            if (/[\\"]/.test(e.path)) fail(`NFS-Ganesha can't export ${e.path} (backslash or quote in path).`);
+            out.push("EXPORT {", `    Export_Id = ${e.id};`, `    Path = "${e.path}";`, `    Pseudo = "${e.path}";`,
+                "    Access_Type = None;", "    FSAL { Name = VFS; }");
+            for (const r of e.rules) {
+                if (!HOST_RE.test(r.host)) fail(`Invalid NFS client "${r.host}".`);
+                out.push("    CLIENT {", `        Clients = "${r.host}";`, `        Access_Type = ${r.rw ? "RW" : "RO"};`,
+                    `        Squash = ${r.squash};`, `        PrivilegedPort = ${r.insecure ? "false" : "true"};`);
+                for (const x of r.extra || []) {
+                    const m = x.match(/^anon(uid|gid)=(-?\d+)$/);
+                    if (m) out.push(`        Anonymous_${m[1]} = ${m[2]};`);
+                }
+                out.push("    }");
+            }
+            out.push("}", "");
+        }
+        return out.join("\n") + "\n";
+    }
+
+    /* Minimal Ganesha config reader: blocks `NAME { ... }`, params `key = v1, v2;`,
+     * "#" comments, quoted strings; %include/%dir lines are skipped. Keys are lowercased. */
+    function parseGaneshaConf(text) {
+        const toks = [];
+        const src = (text || "").replace(/^\s*%.*$/gm, "");
+        for (let i = 0; i < src.length;) {
+            const c = src[i];
+            if (/\s/.test(c)) { i++; continue }
+            if (c === "#") { while (i < src.length && src[i] !== "\n") i++; continue }
+            if ("{}=;,".includes(c)) { toks.push({ p: c }); i++; continue }
+            if (c === '"' || c === "'") {
+                let j = i + 1; while (j < src.length && src[j] !== c) j++;
+                toks.push({ w: src.slice(i + 1, j) }); i = j + 1; continue;
+            }
+            let j = i; while (j < src.length && !/[\s{}=;,#"']/.test(src[j])) j++;
+            toks.push({ w: src.slice(i, j) }); i = j;
+        }
+        let k = 0;
+        function block() {
+            const b = { params: {}, blocks: [] };
+            while (k < toks.length && toks[k].p !== "}") {
+                const t = toks[k++];
+                if (t.w === undefined) continue; // stray punctuation
+                if (toks[k]?.p === "{") { k++; const sub = block(); k++; b.blocks.push({ name: t.w.toLowerCase(), ...sub }); continue }
+                if (toks[k]?.p === "=") {
+                    k++;
+                    const vals = [];
+                    while (k < toks.length && toks[k].p !== ";" && toks[k].p !== "}") { if (toks[k].w !== undefined) vals.push(toks[k].w); k++ }
+                    if (toks[k]?.p === ";") k++;
+                    (b.params[t.w.toLowerCase()] ||= []).push(...vals);
+                }
+            }
+            return b;
+        }
+        return block();
+    }
+
+    const SQUASH_FROM_GANESHA = v => {
+        v = (v || "root_squash").toLowerCase();
+        if (["no_root_squash", "none", "noidsquash"].includes(v)) return "no_root_squash";
+        if (["all", "all_squash", "allsquash", "all_anonymous", "allanonymous", "all_anomnymous"].includes(v)) return "all_squash";
+        return "root_squash";
+    };
+
+    // EXPORT blocks -> the same {path, rules} shape parseExports() returns.
+    function exportsFromGanesha(text, defaultsText) {
+        const defs = parseGaneshaConf(defaultsText).blocks.find(b => b.name === "export_defaults")?.params || {};
+        const out = [];
+        for (const ex of parseGaneshaConf(text).blocks.filter(b => b.name === "export")) {
+            const P = ex.params, path = P.path?.[0];
+            if (!path) continue;
+            const pick = (c, key) => c?.[key]?.[0] ?? P[key]?.[0] ?? defs[key]?.[0];
+            const clients = ex.blocks.filter(b => b.name === "client");
+            const sources = clients.length ? clients.map(c => c.params) : [{ clients: ["*"] }];
+            const rules = [];
+            for (const c of sources) {
+                const access = (pick(c, "access_type") || "None").toUpperCase();
+                if (access === "NONE" || access === "MDONLY") continue;
+                const priv = /^(true|yes|1|on)$/i.test(pick(c, "privilegedport") || "false");
+                const extra = [];
+                const au = pick(c, "anonymous_uid"), ag = pick(c, "anonymous_gid");
+                if (au !== undefined) extra.push(`anonuid=${au}`);
+                if (ag !== undefined) extra.push(`anongid=${ag}`);
+                for (const host of c.clients || [])
+                    rules.push({ host, rw: access === "RW", squash: SQUASH_FROM_GANESHA(pick(c, "squash")), insecure: !priv, extra });
+            }
+            out.push({ path: path.replace(/\/+$/, "") || "/", id: +(P.export_id?.[0] ?? NaN), rules });
+        }
+        return out;
+    }
+
+    // Kernel NFS can't run in an LXC container (no nfsd in the container's kernel view).
+    async function nfsEnvironment() {
+        const container = (await tryRun(["cat", "/run/systemd/container"], { admin: false })).trim();
+        const lxc = /^lxc/.test(container);
+        return { container, lxc, kernelSupported: !lxc };
+    }
+
+    function serverInfo(p) {
+        return { installed: present(p), masked: p.LoadState === "masked" || p.UnitFileState === "masked", active: p.ActiveState === "active", enabled: p.UnitFileState };
+    }
+
+    /* The running server's config is the primary: exports are read from it, and
+     * the other server's file is generated from it. With nothing running, the
+     * server that would be used (Ganesha in LXC) is primary. Ganesha can only be
+     * primary once our file exists and is included from ganesha.conf. */
+    async function loadNfs() {
+        const [mine, sys, gMain, gMine, k, g, env] = await Promise.all([
+            readFile(NFS_FILE), readFile("/etc/exports").catch(() => ""),
+            readFile(GANESHA_CONF).catch(() => null), readFile(GANESHA_FILE).catch(() => null),
+            unitState(NFS_UNITS.kernel), unitState(NFS_UNITS.ganesha), nfsEnvironment(),
+        ]);
+        const servers = { kernel: serverInfo(k), ganesha: serverInfo(g) };
+        servers.kernel.supported = env.kernelSupported;
+        servers.ganesha.supported = true;
+        const active = servers.ganesha.active ? "ganesha" : servers.kernel.active && env.kernelSupported ? "kernel" : null;
+        const recommended = env.kernelSupported ? "kernel" : "ganesha";
+
+        const ganesha = { configured: gMain !== null, conf: GANESHA_CONF, file: GANESHA_FILE, included: false, inSync: false };
+        if (ganesha.configured) ganesha.included = GANESHA_INCLUDE_RE.test(gMain);
+        const ganeshaReady = ganesha.included && gMine !== null;
+        const want = active || (servers.ganesha.installed && (!env.kernelSupported || servers.ganesha.enabled === "enabled") ? "ganesha" : "kernel");
+        const primary = want === "ganesha" && ganeshaReady ? "ganesha" : "kernel";
+
+        const exports = primary === "ganesha" ? exportsFromGanesha(gMine, gMain) : parseExports(mine);
+        try {
+            ganesha.inSync = !ganesha.configured ? true
+                : primary === "ganesha" ? (mine || "") === formatExports(exports)
+                    : ganesha.included && gMine === formatGanesha(exports, gMine, gMain);
+        } catch (e) { ganesha.err = e.message }
+
+        return {
+            exports, system: parseExports(sys), file: NFS_FILE, ganesha, servers, active, primary, recommended, env,
+            // exports written straight into ganesha.conf by other tools (read-only here)
+            ganeshaSystem: gMain ? exportsFromGanesha(gMain, gMain) : [],
+        };
+    }
+
+    // Writes both files; returns a function that puts the previous contents back.
+    async function writeNfsFiles(list) {
+        const content = formatExports(list);
+        const [old, gMain, gOld] = await Promise.all([readFile(NFS_FILE),
+            readFile(GANESHA_CONF).catch(() => null), readFile(GANESHA_FILE).catch(() => null)]);
+        const gContent = gMain !== null ? formatGanesha(list, gOld, gMain) : null;
+        await run(["mkdir", "-p", "/etc/exports.d"]);
+        await writeFile(NFS_FILE, content);
+        if (gContent !== null) {
+            await writeFile(GANESHA_FILE, gContent); // must exist before ganesha.conf includes it
+            if (!GANESHA_INCLUDE_RE.test(gMain)) {
+                await tryRun(["cp", "--update=none", "--", GANESHA_CONF, GANESHA_CONF + ".storage-console.bak"]);
+                await writeFile(GANESHA_CONF, gMain.replace(/\n*$/, "\n") +
+                    `\n# Exports managed by Storage Console (Cockpit)\n%include "${GANESHA_FILE}"\n`);
+            }
+        }
+        return async () => {
+            await writeFile(NFS_FILE, old); // null removes the file
+            // Never remove the Ganesha file: ganesha.conf includes it now.
+            if (gContent !== null) await writeFile(GANESHA_FILE, gOld ?? formatGanesha([], null, gMain));
+        };
+    }
+
+    // SIGHUP Ganesha, then check its log for errors written since.
+    async function reloadGanesha() {
+        const size = async () => parseInt(await tryRun(["stat", "-c", "%s", "--", GANESHA_LOG]), 10) || 0;
+        const before = await size();
+        await run(["systemctl", "reload", NFS_UNITS.ganesha]);
+        await sleep(1500);
+        const after = await size();
+        const text = await tryRun(["tail", "-c", `+${after < before ? 1 : before + 1}`, "--", GANESHA_LOG]);
+        const errs = text.split("\n").filter(l => /:(CRIT|MAJ|FATAL) :/.test(l))
+            .map(l => l.replace(/^.*?:(CRIT|MAJ|FATAL) :/, "").trim());
+        if (errs.length) fail(`NFS-Ganesha reported: ${errs.slice(-3).join(" · ")}`);
+        if ((await unitState(NFS_UNITS.ganesha)).ActiveState !== "active") fail("NFS-Ganesha stopped after reloading its configuration.");
+    }
+
+    async function applyNfs(which) {
+        if (which === "kernel") await run(["exportfs", "-ra"]);
+        if (which === "ganesha") await reloadGanesha();
+    }
+    async function activeNfs() {
+        const [k, g] = await Promise.all([unitState(NFS_UNITS.kernel), unitState(NFS_UNITS.ganesha)]);
+        return k.ActiveState === "active" ? "kernel" : g.ActiveState === "active" ? "ganesha" : null;
+    }
+
+    async function saveNfs(list) {
+        const active = await activeNfs();
+        const restore = await writeNfsFiles(list);
+        try {
+            await applyNfs(active);
+        } catch (e) {
+            await restore();
+            await applyNfs(active).catch(() => { });
+            throw new Error(`The NFS server rejected the change, previous exports restored. ${e.message}`);
+        }
+    }
+
+    async function startNfs(target) {
+        if (target === "ganesha") {
+            await tryRun(["systemctl", "disable", "--now", NFS_UNITS.kernel]);
+            await run(["systemctl", "mask", ...KERNEL_UNITS]); // as this host was originally set up
+            await run(["systemctl", "enable", "--now", NFS_UNITS.ganesha]);
+        } else {
+            await tryRun(["systemctl", "disable", "--now", NFS_UNITS.ganesha]);
+            await run(["systemctl", "unmask", ...KERNEL_UNITS]);
+            await run(["systemctl", "enable", "--now", NFS_UNITS.kernel]);
+        }
+    }
+
+    // Make `target` the NFS server: sync both configs, stop and disable the other
+    // server (masking kernel NFS when Ganesha takes over), enable and start target.
+    async function switchNfs(target) {
+        if (!NFS_UNITS[target]) fail("Unknown NFS server.");
+        if (target === "kernel" && !(await nfsEnvironment()).kernelSupported)
+            fail("The kernel NFS server can't run in an LXC container. Use NFS-Ganesha.");
+        if (!present(await unitState(NFS_UNITS[target]))) fail(`${NFS_NAMES[target]} isn't installed.`);
+        const before = await activeNfs();
+        const { exports } = await loadNfs();
+        await writeNfsFiles(exports);
+        try {
+            await startNfs(target);
+            await sleep(1000);
+            if ((await unitState(NFS_UNITS[target])).ActiveState !== "active") fail(`${NFS_NAMES[target]} didn't start.`);
+            if (target === "ganesha") await reloadGanesha(); // surfaces export errors from the log
+        } catch (e) {
+            let back = "";
+            if (before && before !== target) back = await startNfs(before).then(() => ` Switched back to ${NFS_NAMES[before]}.`, () => "");
+            throw new Error(`Switching to ${NFS_NAMES[target]} failed: ${e.message}${back}`);
+        }
+    }
+
+    /* ---------- services ---------- */
+
+    const SERVICES = [
+        { unit: "smbd.service", label: "SMB file service", desc: "Windows, macOS and Linux file sharing", pkg: "samba" },
+        { unit: "nmbd.service", label: "NetBIOS name service", desc: "Legacy Windows network browsing", pkg: "samba" },
+        // Two possible NFS servers; whichever is running wins. The kernel server is
+        // listed first, so it is the one offered for install when neither exists.
+        {
+            unit: "nfs-server.service", label: "NFS server", desc: "Linux/Unix file sharing",
+            variants: [
+                { unit: "nfs-server.service", pkg: "nfs-kernel-server", backend: "kernel", label: "NFS server (kernel)" },
+                { unit: "nfs-ganesha.service", pkg: "nfs-ganesha", backend: "ganesha", label: "NFS server (NFS-Ganesha)" },
+            ],
+        },
+        { unit: "avahi-daemon.service", label: "Bonjour / mDNS", desc: "Lets Macs discover this NAS", pkg: "avahi-daemon" },
+        // Debian/Ubuntu split wsdd: newer releases ship the daemon as wsdd-server
+        // (wsdd-server.service); older ones ship wsdd.service in the wsdd package.
+        {
+            unit: "wsdd.service", label: "WS-Discovery", desc: "Lets Windows 10/11 discover this NAS",
+            variants: [{ unit: "wsdd-server.service", pkg: "wsdd-server" }, { unit: "wsdd.service", pkg: "wsdd" }],
+        },
+    ];
+    // `unit` above is the stable key the UI uses; variants are the real unit/package pairs.
+    const variantsOf = s => s.variants || [{ unit: s.unit, pkg: s.pkg }];
+    const ALL_UNITS = SERVICES.flatMap(s => variantsOf(s).map(v => v.unit));
+    const APT_ENV = ["DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a"];
+
+    async function unitState(unit) {
+        const out = await tryRun(["systemctl", "show", "--property=LoadState,ActiveState,UnitFileState", unit], { admin: false });
+        return Object.fromEntries(out.split("\n").filter(Boolean).map(l => l.split("=")));
+    }
+    // Masked units still exist (they are deliberately turned off), so they count as installed.
+    const present = p => !!p.LoadState && p.LoadState !== "not-found";
+    const aptHas = pkg => run(["apt-cache", "show", "--no-all-versions", pkg], { admin: false }).then(() => true, () => false);
+
+    // Each result: key (stable id), unit/pkg (the variant in use, or the one
+    // to install), installed, active, enabled.
+    async function loadServices() {
+        const env = await nfsEnvironment();
+        return Promise.all(SERVICES.map(async s => {
+            // In LXC the kernel NFS server can't run: never pick or offer it.
+            const vs = variantsOf(s).filter(v => !(v.backend === "kernel" && !env.kernelSupported));
+            const states = await Promise.all(vs.map(v => unitState(v.unit)));
+            // Pick the variant in use: running > enabled > installed > masked.
+            const rank = p => !present(p) ? -1 : p.UnitFileState === "masked" || p.LoadState === "masked" ? 0
+                : p.ActiveState === "active" ? 3 : p.UnitFileState === "enabled" ? 2 : 1;
+            let i = -1, best = -1;
+            states.forEach((p, j) => { const r = rank(p); if (r > best) { best = r; i = j } });
+            const installed = i >= 0;
+            if (!installed) {
+                i = 0; // prefer the first variant whose package the repos offer
+                if (vs.length > 1) for (let j = 0; j < vs.length; j++) if (await aptHas(vs[j].pkg)) { i = j; break }
+            }
+            const p = states[i];
+            return {
+                key: s.unit, label: vs[i].label || s.label, desc: s.desc, unit: vs[i].unit, pkg: vs[i].pkg,
+                backend: vs[i].backend,
+                // other variants that exist on this host, e.g. a masked kernel NFS next to Ganesha
+                alternatives: vs.filter((v, j) => j !== i && present(states[j])).map(v => v.unit),
+                installed, active: p.ActiveState, enabled: p.UnitFileState,
+            };
+        }));
+    }
+    async function serviceAction(unit, action) {
+        if (!ALL_UNITS.includes(unit) || !["start", "stop", "restart", "enable", "disable"].includes(action)) fail("Invalid service action.");
+        await run(["systemctl", action, ...(action === "enable" || action === "disable" ? ["--now"] : []), unit]);
+    }
+
+    // Installs the package that provides a known unit (apt only). If the
+    // package lists are stale, refreshes them once and retries.
+    async function installService(unit) {
+        const s = SERVICES.flatMap(variantsOf).find(v => v.unit === unit);
+        if (!s) fail("Unknown service.");
+        await run(["test", "-x", "/usr/bin/apt-get"], { admin: false })
+            .catch(() => fail("Automatic install needs apt-get. Install the package manually."));
+        const apt = (...args) => run(["apt-get", "-y", "-q", "-o", "DPkg::Lock::Timeout=120",
+            "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold", ...args], { environ: APT_ENV });
+        const tail = e => new Error(`Installing ${s.pkg} failed: ${e.message.trim().split("\n").slice(-3).join(" ")}`);
+        try {
+            await apt("install", s.pkg);
+        } catch (_) {
+            try { await apt("update"); await apt("install", s.pkg) } catch (e) { throw tail(e) }
+        }
+        await run(["systemctl", "daemon-reload"]).catch(() => { });
+        const st = await unitState(s.unit);
+        if (!present(st))
+            fail(`${s.pkg} was installed, but it doesn't provide ${s.unit}. Install the right package manually.`);
+        if (st.LoadState === "masked")
+            fail(`${s.pkg} is installed, but ${s.unit} is masked (deliberately disabled). Unmask it with "systemctl unmask ${s.unit}" if you want to use it.`);
+        return s.pkg;
+    }
+
+    /* ---------- folder browser ---------- */
+
+    // Subdirectory names of `path` (symlinks to directories included).
+    async function listDirs(path, admin) {
+        path = (path || "").replace(/\/+$/, "") || "/";
+        if (!path.startsWith("/") || /[\0\n\r]/.test(path)) fail("Path must be absolute.");
+        const out = await run(["find", path, "-mindepth", "1", "-maxdepth", "1", "-xtype", "d", "-printf", "%f\\0"], { admin });
+        return out.split("\0").filter(Boolean).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base", numeric: true }));
+    }
+
+    /* ---------- sizes ---------- */
+
+    // du exits non-zero when it can't read some files but still prints a total,
+    // so collect stdout via stream() instead of relying on the promise value.
+    function folderSize(path, admin) {
+        return new Promise((resolve, reject) => {
+            const opts = { err: "message" };
+            if (admin) opts.superuser = "require";
+            let out = "";
+            const proc = cockpit.spawn(["timeout", "120", "du", "-s", "-x", "-B1", "--", path], opts);
+            proc.stream(d => { out += d });
+            const done = ex => {
+                const bytes = parseInt(out, 10);
+                if (ex && ex.exit_status === 124) reject(new Error("Too large to measure (over 2 minutes)"));
+                else if (!isNaN(bytes)) resolve({ bytes, partial: !!ex });
+                else reject(new Error((ex && ex.message) || "Couldn't measure folder"));
+            };
+            proc.then(() => done(null), done);
+        });
+    }
+
+    async function volumeOf(path) {
+        const out = await run(["df", "-B1", "--output=source,size,used,avail,target", "--", path], { admin: false });
+        const f = out.trim().split("\n")[1].trim().split(/\s+/);
+        return { source: f[0], size: +f[1], used: +f[2], avail: +f[3], mount: f.slice(4).join(" ") };
+    }
+
+    return {
+        SHELLS, NFS_FILE, run, normPath, folderSize, volumeOf,
+        loadIdentities, createUser, updateUser, deleteUser, setLinuxPassword, setSambaPassword, setSambaEnabled,
+        createGroup, setGroupMembers, deleteGroup,
+        loadShares, saveShare, deleteShare,
+        loadNfs, saveNfs, switchNfs, parseExports, nfsEnvironment,
+        loadServices, serviceAction, installService, listDirs,
+    };
+})();
