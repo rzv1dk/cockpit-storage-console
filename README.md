@@ -17,7 +17,7 @@ Storage Console is a [Cockpit](https://cockpit-project.org/) page for running a 
 
 Privileged actions run through Cockpit's administrative access. Commands use argument arrays, and the few shell snippets are fixed scripts with arguments passed separately. Names and paths are checked before use.
 
-> **Development status:** this branch includes a `0.2.5-local` build. It has not been published as a GitHub release. Simulated tests are included, but the interface has not yet been tested in a real browser and user creation/editing/importing has not been exercised against real accounts for this build.
+> **Testing status for v0.2.5:** simulated tests are included, but the interface has not yet been tested in a real browser and user creation/editing/importing has not been exercised against real accounts for this release.
 
 ## Requirements
 
@@ -85,6 +85,8 @@ The web plugin runs inside the NAS container and does not directly manage host p
 The collector requires Python 3, OpenZFS with `zpool status -j`, and `smartctl` on the Proxmox host. It writes `/var/lib/storage-console/health.json` every 15 minutes. SMART queries use `-n standby` to avoid waking sleeping disks; `STANDBY` and `UNKNOWN` are not passes. The report contains pool names and disk identifiers, so review who can read it. A SMART overall-health pass does not guarantee a healthy disk.
 
 For an LXC, review the files in `host/`, install the collector and units on the host, and arrange a **read-only** bind mount of `/var/lib/storage-console` at `/mnt/storage-console-host` in the container. Select an unused Proxmox mount-point slot after inspecting the container configuration; do not overwrite existing mounts. The host timer and collector require host administration and are not installed from the container. The page marks old reports as stale.
+
+The host files are available in a repository checkout or the separate `cockpit-storage-console-host-<version>.tar.gz` release asset. The plugin `.deb` and plugin tarball do not automatically install the host collector.
 
 For example, from a reviewed checkout on the Proxmox host, after confirming the three destination files do not already exist:
 

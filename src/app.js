@@ -1,7 +1,7 @@
 /* Storage Console – UI. Plain DOM; user data only ever goes into text nodes. */
 "use strict";
 
-const STORAGE_CONSOLE_VERSION = "0.2.5-local";
+const STORAGE_CONSOLE_VERSION = "0.2.5";
 
 /* ---------------- tiny DOM helpers ---------------- */
 
@@ -249,7 +249,7 @@ function render() {
     const app = document.getElementById("app");
     app.replaceChildren(
         h("header", { class: "topbar" },
-            h("div", { class: "brand", title: "Local development build; not a published release" }, h("span", { class: "logo" }, icon("logo")), "Storage Console",
+            h("div", { class: "brand", title: `Storage Console ${STORAGE_CONSOLE_VERSION}` }, h("span", { class: "logo" }, icon("logo")), "Storage Console",
                 h("span", { class: "sub" }, `v${STORAGE_CONSOLE_VERSION}`)),
             h("span", { class: "spacer" }), adminChip,
             iconBtn("refresh", "Reload", () => load())),
@@ -332,8 +332,8 @@ PAGES.settings = () => {
     if (S.releaseError) releaseStatus = `Check failed: ${S.releaseError}`;
     else if (S.release) releaseStatus = cmp === null ? `Latest release: ${S.release.tag}; versions could not be compared.`
         : cmp < 0 ? `Newer release available: ${S.release.tag}.`
-        : cmp > 0 ? `Latest published release: ${S.release.tag}. This local build has a newer version number and is not a published release.`
-        : `Latest published release: ${S.release.tag}. This is a local build and may differ from that release.`;
+        : cmp > 0 ? `Latest published release: ${S.release.tag}. The installed version number is newer.`
+        : `Installed version matches the latest published release: ${S.release.tag}.`;
     return [
         pageHead("Settings", "Check versions and manage NAS-container dependencies."),
         adminBanner(),
@@ -343,7 +343,7 @@ PAGES.settings = () => {
                 h("p", {}, `Installed: ${STORAGE_CONSOLE_VERSION}`),
                 h("p", {}, releaseStatus),
                 btn(S.releaseBusy ? "Checking…" : "Check GitHub releases", checkStorageRelease, { ic: "refresh", disabled: S.releaseBusy }),
-                h("p", { class: "help" }, "Checks the latest published GitHub release. Checking does not install or replace this local build."),
+                h("p", { class: "help" }, "Checks the latest published GitHub release. Checking does not install or replace this build."),
                 h("a", { href: "https://github.com/rzv1dk/cockpit-storage-console/releases", target: "_blank", rel: "noopener noreferrer" }, "View GitHub releases"))),
         h("div", { class: "panel" },
             h("div", { class: "panel-title" }, icon("download"), "NAS-container dependencies",

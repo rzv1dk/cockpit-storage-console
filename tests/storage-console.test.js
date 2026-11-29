@@ -68,7 +68,8 @@ const user = { name: "testuser", password: "test", shell: "/usr/sbin/nologin", g
     assert.deepStrictEqual(names('sortedUsers(users,{key:"gid",direction:"desc"})'), ["alice", "zoe", "bob"]);
     assert.deepStrictEqual(names('sortedShares(shares,{key:"size",direction:"asc"},sizes)'), ["Archive", "Zebra", "Media"]);
     assert.deepStrictEqual(names('sortedShares(shares,{key:"size",direction:"desc"},sizes)'), ["Zebra", "Archive", "Media"]);
-    assert.strictEqual(NAS.compareRelease("0.2.4-local", "v0.1.0"), 1);
+    assert.strictEqual(NAS.compareRelease("0.2.5", "v0.1.0"), 1);
+    assert.strictEqual(NAS.compareRelease("0.2.5", "v0.2.5"), 0);
     assert.strictEqual((await NAS.latestGithubRelease()).tag, "v0.1.0");
     assert((await NAS.loadDependencies()).every(dep => !dep.missing.length));
     calls = [];

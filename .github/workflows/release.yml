@@ -63,6 +63,7 @@ jobs:
           EOF
           dpkg-deb --root-owner-group --build "$root" "build/${pkg}_${VERSION}_all.deb"
           tar -C src --transform "s,^\.,storage-console," -czf "build/${pkg}-${VERSION}.tar.gz" .
+          tar -C host --transform "s,^\.,storage-console-host," -czf "build/${pkg}-host-${VERSION}.tar.gz" .
           # install.sh pinned to this release (for .../releases/latest/download/install.sh)
           ref="${GITHUB_REF_NAME}"; [[ "$GITHUB_REF" == refs/tags/v* ]] || ref="${GITHUB_SHA}"
           sed 's/^REF="main" .*$/REF="'"$ref"'"/' install.sh > build/install.sh
@@ -85,4 +86,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" build/*.deb build/*.tar.gz build/install.sh build/SHA256SUMS \
-            --title "Storage Console $GITHUB_REF_NAME" --generate-notes
+            --title "Storage Console $GITHUB_REF_NAME" --generate-notes \
+            --notes "Safety note: automated simulated tests passed, but this version has not yet been tested in a real browser or against real user creation/editing/imports. The host health collector is optional and must be installed separately after review."
