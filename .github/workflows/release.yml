@@ -19,8 +19,12 @@ jobs:
         run: |
           for f in src/*.js; do node --check "$f"; done
           python3 -m json.tool src/manifest.json > /dev/null
+          python3 -c 'compile(open("host/storage-console-health").read(), "host/storage-console-health", "exec")'
           sh -n install.sh
           bash -n scripts/deploy.sh
+
+      - name: Run simulated safety tests
+        run: node tests/storage-console.test.js
 
       - name: Work out version
         id: ver

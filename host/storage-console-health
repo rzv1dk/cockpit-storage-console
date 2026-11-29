@@ -1,0 +1,81 @@
+#!/usr/bin/python3
+"""Publish read-only, non-secret ZFS/SMART status for Storage Console."""
+import datetime
+import json
+import os
+import subprocess
+import tempfile
+
+DEST = "/var/lib/storage-console/health.json"
+
+def command(args, timeout=20):
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+
+def smart(path):
+    try:
+        result = command(["/usr/sbin/smartctl", "-j", "-H", "-n", "standby", path], 15)
+        data = json.loads(result.stdout)
+        passed = data.get("smart_status", {}).get("passed")
+        mode = data.get("power_mode", {}).get("name", "")
+        if passed is True:
+            state = "PASSED"
+        elif passed is False:
+            state = "FAILED"
+        elif "STANDBY" in mode.upper() or "SLEEP" in mode.upper():
+            state = "STANDBY"
+        else:
+            state = "UNKNOWN"
+        return {"state": state, "power_mode": mode}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {"state": "UNKNOWN", "power_mode": ""}
+
+def leaves(nodes):
+    result = []
+    for node in nodes.values():
+        if node.get("vdev_type") == "disk":
+            path = node.get("path", "")
+            result.append({
+                "name": node.get("name", ""), "path": path, "state": node.get("state", "UNKNOWN"),
+                "read_errors": node.get("read_errors", ""), "write_errors": node.get("write_errors", ""),
+                "checksum_errors": node.get("checksum_errors", ""), "smart": smart(path),
+            })
+        result.extend(leaves(node.get("vdevs", {})))
+    return result
+
+def main():
+    status = command(["/usr/sbin/zpool", "status", "-j", "-P"], 30)
+    if status.returncode:
+        raise RuntimeError("zpool status failed")
+    pools = json.loads(status.stdout).get("pools", {})
+    listing = command(["/usr/sbin/zpool", "list", "-Hp", "-o", "name,size,alloc,free,capacity,health"], 20)
+    if listing.returncode:
+        raise RuntimeError("zpool list failed")
+    sizes = {}
+    for line in listing.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 6:
+            sizes[parts[0]] = {"size": int(parts[1]), "allocated": int(parts[2]),
+                               "free": int(parts[3]), "capacity": int(parts[4])}
+    items = []
+    for name, pool in pools.items():
+        scan = pool.get("scan_stats", {})
+        items.append({"name": name, "state": pool.get("state", "UNKNOWN"), "space": sizes.get(name),
+                      "scan": {key: scan.get(key, "") for key in ("function", "state", "start_time", "end_time", "errors")},
+                      "error_count": pool.get("error_count", ""), "disks": leaves(pool.get("vdevs", {}))})
+    payload = {"version": 1, "host": os.uname().nodename,
+               "collected_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+               "pools": items}
+    os.makedirs(os.path.dirname(DEST), mode=0o755, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".health-", dir=os.path.dirname(DEST))
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(payload, f)
+            f.write("\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, DEST)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+if __name__ == "__main__":
+    main()

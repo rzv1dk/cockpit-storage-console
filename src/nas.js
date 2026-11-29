@@ -129,12 +129,78 @@ const NAS = (() => {
         await run(["smbpasswd", on ? "-e" : "-d", name]);
     }
 
-    async function createUser({ name, fullname = "", password, groups = [], shell, smb, home = true }) {
+    async function createEmptyHome(path, name, parent) {
+        await run(["python3", "-c", [
+            "import os,pwd,sys",
+            "path,name,parent=sys.argv[1:]",
+            "assert os.path.dirname(path)==parent and os.path.realpath(parent)==parent",
+            "user=pwd.getpwnam(name)",
+            "pfd=os.open(parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)",
+            "os.mkdir(os.path.basename(path),0o700,dir_fd=pfd)",
+            "fd=os.open(os.path.basename(path),os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=pfd)",
+            "os.fchown(fd,user.pw_uid,user.pw_gid)",
+            "os.fchmod(fd,0o700)",
+            "os.close(fd); os.close(pfd)",
+        ].join("\n"), path, name, parent]);
+    }
+
+    async function createUser({ name, fullname = "", password, groups = [], shell, smb, home = true, uid = "", homePath = "", homeMode = "default", existingShare = "" }) {
         checkName(name, "Username"); checkPassword(password); checkText(fullname, "Full name");
         if (!SHELLS[shell]) fail("Unknown login type.");
+        if (!["default", "custom", "existing", "private"].includes(homeMode)) fail("Unknown home option.");
         groups.forEach(g => checkName(g, "Group"));
-        const argv = ["useradd", home ? "--create-home" : "--no-create-home", "--user-group",
+        let uidValue = "";
+        if (uid !== "" && uid !== null && uid !== undefined) {
+            if (!/^\d+$/.test(String(uid)) || Number(uid) < UID_MIN || Number(uid) > UID_MAX)
+                fail(`UID must be an unused integer from ${UID_MIN} to ${UID_MAX}.`);
+            uidValue = String(Number(uid));
+            let taken = false;
+            try { await run(["getent", "passwd", uidValue], { admin: false }); taken = true }
+            catch (e) { if (e.exitStatus !== 2) throw e }
+            if (taken) fail(`UID ${uidValue} is already in use.`);
+        }
+        let path = "", privateParent = "";
+        if (homeMode !== "default") {
+            if (!homePath) fail("Enter an absolute home folder path.");
+            path = normPath(homePath);
+            if (SYSTEM_DIRS.some(p => p !== "/" && (path === p || path.startsWith(p + "/"))))
+                fail("Choose a home folder outside system directories.");
+            for (const mount of ["/mnt/local-zfs1/Data1", "/mnt/local-zfs2/Data1"]) {
+                if (path === mount || path.startsWith(mount + "/"))
+                    if ((await run(["findmnt", "-n", "-o", "FSTYPE", "--mountpoint", mount], { admin: false })
+                        .catch(() => "")).trim() !== "zfs") fail(`Required ZFS data mount ${mount} is not mounted.`);
+            }
+            if (homeMode === "existing" || homeMode === "private") {
+                if (!home) fail("Creating a home folder is required for this option.");
+                const shares = await loadShares();
+                if (homeMode === "existing") {
+                    if (!smb) fail("Using an existing SMB share requires Windows/Mac access.");
+                    const share = shares.shares.find(s => s.name === existingShare);
+                    if (!share || !share.path) fail("Choose an existing share.");
+                    const base = share.path.replace(/\/+$/, "");
+                    if (path !== base && !path.startsWith(base + "/")) fail("Home folder must be the selected share or inside it.");
+                } else {
+                    if (!smb) fail("A private SMB share requires Windows/Mac access.");
+                    checkShareName(name);
+                    if (!shares.registryEnabled) fail("Samba registry shares are not enabled.");
+                    if (shares.shares.some(s => s.name.toLowerCase() === name.toLowerCase())) fail(`A share named ${name} already exists.`);
+                    let exists = false;
+                    try { await run(["sh", "-c", '[ -e "$1" ] || [ -L "$1" ]', "home-check", path]); exists = true }
+                    catch (e) { if (e.exitStatus !== 1) throw e }
+                    if (exists) fail("The private home path already exists; choose a new folder to avoid exposing existing data.");
+                    const parent = path.slice(0, path.lastIndexOf("/")) || "/";
+                    const resolved = (await run(["realpath", "-e", "--", parent])).trim();
+                    if (!["/home", "/mnt", "/srv"].some(base => resolved === base || resolved.startsWith(base + "/")))
+                        fail("For a private share choose an existing parent under /home, /mnt, or /srv.");
+                    if (resolved !== parent) fail("The private home parent must not contain symlinks or redundant path components.");
+                    privateParent = resolved;
+                }
+            }
+        }
+        const argv = ["useradd", home && homeMode !== "private" ? "--create-home" : "--no-create-home", "--user-group",
             "--shell", shell, "--comment", fullname];
+        if (uidValue) argv.push("--uid", uidValue);
+        if (path) argv.push("--home-dir", path);
         if (groups.length) argv.push("--groups", groups.join(","));
         argv.push("--", name);
         await run(argv);
@@ -144,10 +210,20 @@ const NAS = (() => {
         } catch (e) {
             throw new Error(`User ${name} was created, but setting the password failed: ${e.message}`);
         }
+        if (homeMode === "private") {
+            try {
+                await createEmptyHome(path, name, privateParent);
+                await saveShare({ name, path, comment: `Home folder for ${name}`, everyone: "none",
+                    perms: { [name]: "rw" }, guest: false, hidden: false, recycle: false,
+                    timeMachine: false, tmMaxSize: "", vfs: [], params: {} }, true, null);
+            } catch (e) {
+                throw new Error(`User ${name} was created, but home folder/share setup did not complete: ${e.message}. The folder or SMB share may exist; inspect them before retrying.`);
+            }
+        }
     }
 
     // `managed` = the groups the UI shows; memberships outside it are preserved.
-    async function updateUser(name, { fullname, groups, shell }, current, managed, self) {
+    async function updateUser(name, { fullname, groups, shell, homePath, createHome = false }, current, managed, self) {
         checkName(name, "Username"); checkText(fullname, "Full name");
         if (!SHELLS[shell] && shell !== current.shell) fail("Unknown login type.");
         groups.forEach(g => checkName(g, "Group"));
@@ -155,10 +231,40 @@ const NAS = (() => {
             fail("You can't remove your own administrator rights from here – you would lock yourself out.");
         const keep = current.groups.filter(g => !managed.includes(g));
         const finalGroups = [...new Set([...keep, ...groups])].filter(g => g !== current.primaryGroup);
+        let newHome = "", created = false;
+        if (homePath !== undefined && homePath !== current.home) {
+            if (!homePath) fail("Home folder path cannot be empty.");
+            newHome = normPath(homePath);
+            if (SYSTEM_DIRS.some(p => p !== "/" && (newHome === p || newHome.startsWith(p + "/"))))
+                fail("Choose a home folder outside system directories.");
+            const live = (await run(["getent", "passwd", name], { admin: false })).trim().split(":");
+            if (live.length < 7 || live[5] !== current.home) fail("The account's home has changed since this form was opened. Refresh and try again.");
+            for (const mount of ["/mnt/local-zfs1/Data1", "/mnt/local-zfs2/Data1"])
+                if (newHome === mount || newHome.startsWith(mount + "/"))
+                    if ((await run(["findmnt", "-n", "-o", "FSTYPE", "--mountpoint", mount], { admin: false }).catch(() => "")).trim() !== "zfs")
+                        fail(`Required ZFS data mount ${mount} is not mounted.`);
+            let isDir = false;
+            try { await run(["test", "-d", newHome]); isDir = true }
+            catch (e) { if (e.exitStatus !== 1) throw e }
+            if (!isDir) {
+                if (!createHome) fail("The new home folder does not exist. Select the create option or choose an existing folder.");
+                const parent = newHome.slice(0, newHome.lastIndexOf("/")) || "/";
+                const resolved = (await run(["realpath", "-e", "--", parent])).trim();
+                if (!["/home", "/mnt", "/srv"].some(base => resolved === base || resolved.startsWith(base + "/")) || resolved !== parent)
+                    fail("Choose an existing parent under /home, /mnt, or /srv without symlinks.");
+                try { await createEmptyHome(newHome, name, parent); created = true }
+                catch (e) { throw new Error(`Could not create the new home folder; the account was not changed. A folder may have been created: ${e.message}`) }
+            }
+        }
         const argv = ["usermod", "--comment", fullname, "--groups", finalGroups.join(",")];
         if (shell !== current.shell) argv.push("--shell", shell);
+        if (newHome) argv.push("--home", newHome);
         argv.push("--", name);
-        await run(argv);
+        try { await run(argv) }
+        catch (e) {
+            if (created) throw new Error(`The account was not updated, but the new empty home folder ${newHome} was created: ${e.message}`);
+            throw e;
+        }
     }
 
     async function deleteUser(name, removeHome, self) {
@@ -274,7 +380,7 @@ const NAS = (() => {
                 await run(["chmod", "2770", "--", path]);
             }
         } else {
-            await run(["test", "-d", path], { admin: false }).catch(() => fail(`Folder ${path} does not exist.`));
+            await run(["test", "-d", path]).catch(() => fail(`Folder ${path} does not exist or cannot be read.`));
         }
 
         const set = {
@@ -683,9 +789,79 @@ const NAS = (() => {
     }
     async function serviceAction(unit, action) {
         if (!ALL_UNITS.includes(unit) || !["start", "stop", "restart", "enable", "disable"].includes(action)) fail("Invalid service action.");
-        await run(["systemctl", action, ...(action === "enable" || action === "disable" ? ["--now"] : []), unit]);
+        await run(["systemctl", action, unit]);
     }
 
+    async function loadHostHealth() {
+        const text = await readFile("/mnt/storage-console-host/health.json");
+        if (!text) throw new Error("Host health feed is unavailable.");
+        const data = JSON.parse(text);
+        if (data.version !== 1 || !Array.isArray(data.pools)) throw new Error("Host health feed has an unsupported format.");
+        return data;
+    }
+    async function folderPermissions(path, admin) {
+        path = normPath(path);
+        const stat = await run(["stat", "-Lc", "Owner: %U (UID %u)\nGroup: %G (GID %g)\nMode: %a (%A)", "--", path], { admin });
+        let acl;
+        try { acl = await run(["getfacl", "-cp", "--", path], { admin }) }
+        catch (_) { acl = "ACL details unavailable (getfacl missing or access denied)."; }
+        return { stat, acl };
+    }
+    async function loadDataMounts() {
+        const paths = ["/mnt/local-zfs1/Data1", "/mnt/local-zfs2/Data1"];
+        const values = await Promise.all(paths.map(path =>
+            run(["findmnt", "-n", "-o", "FSTYPE", "--mountpoint", path], { admin: false })
+                .then(out => out.trim() === "zfs", () => false)));
+        return Object.fromEntries(paths.map((path, i) => [path, values[i]]));
+    }
+    const DEPENDENCIES = [
+        { package: "findutils", label: "Folder browser", commands: ["find"] },
+        { package: "util-linux", label: "Mount checks", commands: ["findmnt"] },
+        { package: "coreutils", label: "Folder details and size", commands: ["stat", "du", "df", "timeout", "realpath", "mkdir", "chmod", "chgrp"] },
+        { package: "libc-bin", label: "User and group lookup", commands: ["getent"] },
+        { package: "python3", label: "Private home folder creation", commands: ["python3"] },
+        { package: "acl", label: "Filesystem ACL details", commands: ["getfacl"] },
+        { package: "curl", label: "GitHub version checks", commands: ["curl"] },
+        { package: "passwd", label: "User and group management", commands: ["useradd", "usermod", "userdel", "groupadd", "groupdel", "gpasswd", "chpasswd"] },
+        { package: "samba-common-bin", label: "Samba share management", commands: ["net", "smbcontrol"] },
+        { package: "samba", label: "Samba account management", commands: ["pdbedit", "smbpasswd"] },
+    ];
+    async function loadDependencies() {
+        return Promise.all(DEPENDENCIES.map(async dep => {
+            const missing = [];
+            for (const command of dep.commands) {
+                try { await run(["sh", "-c", 'PATH=/usr/sbin:/usr/bin:/sbin:/bin; command -v "$1" >/dev/null', "dependency-check", command], { admin: false }) }
+                catch (_) { missing.push(command) }
+            }
+            return { ...dep, missing };
+        }));
+    }
+    async function installDependency(pkg) {
+        const allowed = DEPENDENCIES.find(dep => dep.package === pkg);
+        if (!allowed) fail("Unknown dependency.");
+        const current = (await loadDependencies()).find(dep => dep.package === pkg);
+        if (!current.missing.length) fail("This dependency is already available; nothing was installed.");
+        await run(["apt-get", "-y", "-q", "-o", "DPkg::Lock::Timeout=120",
+            "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold", "install", pkg],
+            { environ: ["DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=l"] });
+    }
+    async function latestGithubRelease() {
+        const out = await run(["curl", "-fsSL", "--connect-timeout", "10", "--max-time", "20",
+            "--proto", "=https", "--proto-redir", "=https",
+            "https://api.github.com/repos/rzv1dk/cockpit-storage-console/releases/latest"], { admin: false });
+        const result = JSON.parse(out);
+        if (!/^v\d+\.\d+\.\d+$/.test(result.tag_name || "")) fail("GitHub did not return a valid release version.");
+        return { tag: result.tag_name, published: result.published_at || "" };
+    }
+    function compareRelease(local, remote) {
+        const parse = v => /^v?(\d+)\.(\d+)\.(\d+)(?:-local)?$/.exec(v || "");
+        const a = parse(local), b = parse(remote);
+        if (!a || !b) return null;
+        for (let i = 1; i <= 3; i++) {
+            if (Number(a[i]) !== Number(b[i])) return Number(a[i]) > Number(b[i]) ? 1 : -1;
+        }
+        return 0;
+    }
     // Installs the package that provides a known unit (apt only). If the
     // package lists are stale, refreshes them once and retries.
     async function installService(unit) {
@@ -753,6 +929,7 @@ const NAS = (() => {
         createGroup, setGroupMembers, deleteGroup,
         loadShares, saveShare, deleteShare,
         loadNfs, saveNfs, switchNfs, parseExports, nfsEnvironment,
-        loadServices, serviceAction, installService, listDirs,
+        loadServices, serviceAction, installService, listDirs, loadHostHealth, folderPermissions, loadDataMounts,
+        loadDependencies, installDependency, latestGithubRelease, compareRelease,
     };
 })();

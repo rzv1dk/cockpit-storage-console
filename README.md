@@ -5,14 +5,18 @@ Storage Console is a [Cockpit](https://cockpit-project.org/) page for running a 
 
 ## Features
 
-- **Users**: create, edit and delete local accounts; set login and SMB passwords; "file access only" (no shell) accounts; enable or disable SMB access.
+- **Users**: create, edit and delete local accounts; set login and SMB passwords; specify an unused UID and home path; optionally create a private SMB home share; "file access only" accounts; sort by name, UID, GID and other columns.
 - **User groups**: create groups and manage their members. The `sudo` group is shown as *administrators*, and you can't lock yourself out of it.
-- **Shared folders (Samba)**: per-user and per-group Read only, Read/Write and Deny permissions; guest access; hidden shares; recycle bin; **Time Machine** targets with an optional size limit; folder sizes and free space on the volume; a folder browser for picking paths.
+- **Shared folders (Samba)**: per-user and per-group Read only, Read/Write and Deny permissions; guest access; hidden shares; recycle bin; **Time Machine** targets with an optional size limit; folder sizes and free space on the volume; a folder picker with filtering and quick locations; sortable columns and a read-only filesystem ACL view.
 - **NFS**: per-folder NFS clients (read-only or read/write, root squashing, insecure ports). One list of exports is kept in sync for **both** the kernel NFS server and **NFS-Ganesha**, and you choose which one runs. The running server's configuration is the primary copy.
-- **Services**: start, stop, enable and disable smbd, nmbd, NFS, Avahi (Bonjour) and WS-Discovery, and **install them with one click** if they're missing (apt).
+- **Services**: independently start/stop and enable/disable at boot smbd, nmbd, NFS, Avahi and WS-Discovery; install supported missing services and dependencies with confirmation (apt).
 - **Containers**: detects LXC, where the kernel NFS server can't run, and uses NFS-Ganesha there.
+- **Storage Health**: optional read-only host-side ZFS and SMART report, including pool capacity, scrub results, disk errors, and stale-report warnings. Requires separate host setup described below.
+- **Settings**: check supported container dependencies and the latest published GitHub release. This check does not install updates; a local development build may differ from the release.
 
-Privileged actions run through Cockpit's administrative access. Every command is passed as an argument list, never as a shell string, and names and paths are checked before use.
+Privileged actions run through Cockpit's administrative access. Commands use argument arrays, and the few shell snippets are fixed scripts with arguments passed separately. Names and paths are checked before use.
+
+> **Development status:** this branch includes a `0.2.4-local` build. It has not been published as a GitHub release. Simulated tests are included, but the interface has not yet been tested in a real browser and user creation/editing has not been exercised against real accounts for this build.
 
 ## Requirements
 
@@ -65,10 +69,35 @@ scripts/deploy.sh --uninstall nas1
 
 ## Setup notes
 
+- **Home folders:** editing a user's home path does not move files or change existing folder ownership, permissions, or SMB share settings. The optional create-folder action creates a new, empty `0700` directory; it never overwrites an existing folder. Account and share creation can partially succeed, so inspect the reported state before retrying. Deleting a user with the home-removal option can delete the selected home and its files.
+- **Filesystem permissions:** Samba permissions and filesystem permissions both apply. The read-only ACL view displays the folder's settings, not a complete effective-access test for every user.
 - **Samba**: shares are stored in Samba's registry (`net conf`). For them to be active, `/etc/samba/smb.conf` needs `include = registry` in `[global]`. The page warns you if it's missing. Shares defined directly in `smb.conf` are shown read-only.
 - **NFS**: exports are written to `/etc/exports.d/storage-console.exports` (kernel NFS) and `/etc/ganesha/storage-console.conf` (NFS-Ganesha, included from `ganesha.conf`; a backup of `ganesha.conf` is saved as `ganesha.conf.storage-console.bak` before the first change). Only the running server is reloaded, and a change it rejects is rolled back. Only one NFS server can run at a time.
 - **LXC containers**: the kernel NFS server needs the host kernel's `nfsd`, which containers can't use, so the option is disabled and NFS-Ganesha is used.
 - **Guest access** also needs `map to guest = bad user` in Samba's `[global]` section.
+
+## Optional Proxmox host health feed
+
+The web plugin runs inside the NAS container and does not directly manage host pools or disks. `host/storage-console-health` and the accompanying systemd service and timer are an optional **host-side**, read-only collector. The normal plugin installer does not install them or alter Proxmox mounts.
+
+The collector requires Python 3, OpenZFS with `zpool status -j`, and `smartctl` on the Proxmox host. It writes `/var/lib/storage-console/health.json` every 15 minutes. SMART queries use `-n standby` to avoid waking sleeping disks; `STANDBY` and `UNKNOWN` are not passes. The report contains pool names and disk identifiers, so review who can read it. A SMART overall-health pass does not guarantee a healthy disk.
+
+For an LXC, review the files in `host/`, install the collector and units on the host, and arrange a **read-only** bind mount of `/var/lib/storage-console` at `/mnt/storage-console-host` in the container. Select an unused Proxmox mount-point slot after inspecting the container configuration; do not overwrite existing mounts. The host timer and collector require host administration and are not installed from the container. The page marks old reports as stale.
+
+For example, from a reviewed checkout on the Proxmox host, after confirming the three destination files do not already exist:
+
+```sh
+sudo install -m 0755 host/storage-console-health /usr/local/sbin/storage-console-health
+sudo install -m 0644 host/storage-console-health.service /etc/systemd/system/storage-console-health.service
+sudo install -m 0644 host/storage-console-health.timer /etc/systemd/system/storage-console-health.timer
+sudo /usr/local/sbin/storage-console-health
+sudo systemctl daemon-reload
+sudo systemctl enable --now storage-console-health.timer
+```
+
+Inspect `pct config <CTID>` and create the container mount directory before configuring the read-only bind mount in an unused `mpN` slot. Do not blindly reuse the slot from another installation. The collector output is readable to users who can access the bind mount.
+
+The current NAS-specific mount checks and folder shortcuts refer to `/mnt/local-zfs1/Data1` and `/mnt/local-zfs2/Data1`; installations using different paths should adapt those checks. Raw ZFS pool capacity differs from dataset-usable space.
 
 ## Development
 

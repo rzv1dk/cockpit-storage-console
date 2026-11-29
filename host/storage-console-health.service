@@ -1,0 +1,7 @@
+[Unit]
+Description=Collect read-only ZFS health for Storage Console
+After=zfs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/storage-console-health

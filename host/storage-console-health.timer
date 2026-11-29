@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh Storage Console host health
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=15min
+Unit=storage-console-health.service
+
+[Install]
+WantedBy=timers.target
