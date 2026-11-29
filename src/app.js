@@ -1,7 +1,7 @@
 /* Storage Console – UI. Plain DOM; user data only ever goes into text nodes. */
 "use strict";
 
-const STORAGE_CONSOLE_VERSION = "0.2.4-local";
+const STORAGE_CONSOLE_VERSION = "0.2.5-local";
 
 /* ---------------- tiny DOM helpers ---------------- */
 
@@ -424,6 +424,67 @@ PAGES.overview = () => {
 
 /* ----- Users ----- */
 
+function downloadJson(name, data) {
+    const blob = new Blob([JSON.stringify(data, null, 2) + "\n"], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = h("a", { href: url, download: name });
+    document.body.append(a);
+    a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+async function exportUserList() {
+    try {
+        const identities = await NAS.loadIdentities();
+        downloadJson("storage-console-users.json", NAS.exportUsers(identities.users));
+        toast(`Exported ${identities.users.length} users; no passwords included.`);
+    } catch (e) { toast(`Could not export users: ${e.message}`, true) }
+}
+async function exportShareList() {
+    try {
+        const result = await NAS.loadShares();
+        downloadJson("storage-console-shares.json", NAS.exportShares(result.shares));
+        toast(`Exported ${result.shares.length} shares.`);
+    } catch (e) { toast(`Could not export shares: ${e.message}`, true) }
+}
+function showImportResults(results) {
+    const created = results.filter(r => r.status === "created").length;
+    const skipped = results.filter(r => r.status === "skip").length;
+    const failed = results.filter(r => r.status === "failed").length;
+    openModal({
+        title: "User import results", saveLabel: null,
+        render: () => [
+            h("p", {}, `${created} created, ${skipped} skipped, ${failed} failed.`),
+            h("p", { class: "help" }, "Created accounts have locked passwords and a no-login shell; no SMB accounts were created. Review access and set passwords separately. Home folders, supplementary groups and shares were not created or changed. Password locks alone may not prevent every form of non-password authentication."),
+            h("div", { class: "dirlist" }, results.map(r => h("div", { class: "pad" },
+                h("b", {}, r.name), ` — ${r.status}: ${r.reason}`))),
+        ],
+    });
+}
+async function prepareUserImport(file) {
+    try {
+        if (!file) return;
+        if (file.size > 1024 * 1024) throw new Error("File is larger than 1 MiB.");
+        const data = JSON.parse(await file.text());
+        NAS.validateUserImport(data);
+        const preview = await NAS.previewUserImport(data);
+        const ready = preview.filter(r => r.status === "ready").length;
+        openModal({
+            title: "Review user import", size: "wide", saveLabel: ready ? `Import ${ready} users` : null,
+            render: () => [
+                h("p", {}, `${ready} ready to import; ${preview.length - ready} will be skipped. Existing users are never changed.`),
+                h("p", { class: "help" }, "Only username, unused UID, full name and home path are imported. New accounts have locked passwords and a no-login shell; no SMB accounts are created. Password locks alone may not prevent every form of non-password authentication. No home folders or shares are created; supplementary groups are not assigned, and primary GIDs may differ. Existing home folders and their files are not touched."),
+                h("div", { class: "dirlist" }, preview.map(r => h("div", { class: "pad" },
+                    h("b", {}, r.name), ` · UID ${r.uid ?? "?"} · ${r.status === "ready" ? `Ready — ${r.home}` : `Skipped — ${r.reason}`}`))),
+            ],
+            onSave: async () => {
+                const results = await NAS.importUsers(data);
+                await load("ids");
+                setTimeout(() => showImportResults(results), 0);
+            },
+        });
+    } catch (e) { toast(`Could not prepare user import: ${e.message}`, true) }
+}
+
 function sortedUsers(users, sort) {
     const value = (u, key) => {
         switch (key) {
@@ -464,12 +525,18 @@ PAGES.users = () => {
     if (!S.ids) return [head, errBanner("ids") || loading()];
     const rows = sortedUsers(S.ids.users.filter(u => matches(S.q.users, u.name, u.fullname, String(u.uid), String(u.gid), ...(u.groups || []))), S.userSort);
     const sel = [...S.sel.users].filter(n => S.ids.users.some(u => u.name === n));
+    const upload = h("input", { type: "file", accept: ".json,application/json", hidden: true,
+        onchange: e => { const file = e.target.files?.[0]; e.target.value = ""; prepareUserImport(file) } });
     return [head, adminBanner(), errBanner("ids"),
         h("div", { class: "panel" },
             h("div", { class: "toolbar" },
                 btn("Create user", () => userModal(), { kind: "primary", ic: "plus" }),
+                btn("Export users", exportUserList, { ic: "download", disabled: S.admin !== true }),
+                btn("Import users", () => upload.click(), { ic: "up", disabled: S.admin !== true }),
+                upload,
                 btn("Delete", () => deleteUsers(sel), { kind: "danger", ic: "trash", disabled: !sel.length }),
                 h("span", { class: "spacer" }), searchBox("users", "Search users")),
+            h("div", { class: "panel-body help" }, "Exports include account names, IDs, home paths and group names, but no passwords. Keep the file private."),
             rows.length ? h("table", { class: "grid" },
                 h("thead", {}, h("tr", {}, selHeader("users", rows.filter(u => u.name !== S.self).map(u => u.name)),
                     userSortHeader("Username", "name"), userSortHeader("Full name", "fullname"),
@@ -741,9 +808,11 @@ PAGES.shares = () => {
         h("div", { class: "panel" },
             h("div", { class: "toolbar" },
                 btn("Create shared folder", () => shareModal(), { kind: "primary", ic: "plus" }),
+                btn("Export shares", exportShareList, { ic: "download", disabled: S.admin !== true }),
                 btn("Delete", () => deleteShares(sel), { kind: "danger", ic: "trash", disabled: !sel.length }),
                 btn("Calculate sizes", () => measureSizes(rows.map(s => s.path)), { ic: "refresh", disabled: !rows.some(s => s.path) || rows.every(s => S.sizes[s.path]?.state === "pending") }),
                 h("span", { class: "spacer" }), searchBox("shares", "Search folders")),
+            h("div", { class: "panel-body help" }, "Share export contains paths, access rules and selected Samba settings, not passwords or a complete restorable Samba/NFS configuration. Keep it private."),
             rows.length ? h("table", { class: "grid" },
                 h("thead", {}, h("tr", {}, selHeader("shares", rows.filter(s => s.source === "registry").map(s => s.name)),
                     shareSortHeader("Share name", "name"), shareSortHeader("Path", "path"),

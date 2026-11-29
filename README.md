@@ -13,10 +13,11 @@ Storage Console is a [Cockpit](https://cockpit-project.org/) page for running a 
 - **Containers**: detects LXC, where the kernel NFS server can't run, and uses NFS-Ganesha there.
 - **Storage Health**: optional read-only host-side ZFS and SMART report, including pool capacity, scrub results, disk errors, and stale-report warnings. Requires separate host setup described below.
 - **Settings**: check supported container dependencies and the latest published GitHub release. This check does not install updates; a local development build may differ from the release.
+- **Export and import**: export users and share details as JSON; preview user imports and skip existing usernames. Imported users have locked passwords and a no-login shell; see the safety notes below.
 
 Privileged actions run through Cockpit's administrative access. Commands use argument arrays, and the few shell snippets are fixed scripts with arguments passed separately. Names and paths are checked before use.
 
-> **Development status:** this branch includes a `0.2.4-local` build. It has not been published as a GitHub release. Simulated tests are included, but the interface has not yet been tested in a real browser and user creation/editing has not been exercised against real accounts for this build.
+> **Development status:** this branch includes a `0.2.5-local` build. It has not been published as a GitHub release. Simulated tests are included, but the interface has not yet been tested in a real browser and user creation/editing/importing has not been exercised against real accounts for this build.
 
 ## Requirements
 
@@ -71,6 +72,7 @@ scripts/deploy.sh --uninstall nas1
 
 - **Home folders:** editing a user's home path does not move files or change existing folder ownership, permissions, or SMB share settings. The optional create-folder action creates a new, empty `0700` directory; it never overwrites an existing folder. Account and share creation can partially succeed, so inspect the reported state before retrying. Deleting a user with the home-removal option can delete the selected home and its files.
 - **Filesystem permissions:** Samba permissions and filesystem permissions both apply. The read-only ACL view displays the folder's settings, not a complete effective-access test for every user.
+- **Exports and imports:** user exports include names, UIDs, GIDs, home paths and informational group and SMB state but no passwords; share exports include access rules and selected Samba settings, not credentials or a complete restorable Samba/NFS configuration. Treat the files as private. Only Storage Console user exports can be imported; imports are previewed, limited to 500 records and 1 MiB, and recheck for conflicts. Existing users, colliding UIDs, same-named groups and existing Samba accounts are skipped. New users get a locked password, a no-login shell and a new private primary group; no home folder, Samba account or supplementary group is created, and primary GIDs may differ. Password locks alone may not prevent every non-password authentication mechanism. Review access before enabling accounts. Samba's account database must be readable to check for existing Samba accounts. A failed import can leave a partially created account or group and should be inspected before retrying.
 - **Samba**: shares are stored in Samba's registry (`net conf`). For them to be active, `/etc/samba/smb.conf` needs `include = registry` in `[global]`. The page warns you if it's missing. Shares defined directly in `smb.conf` are shown read-only.
 - **NFS**: exports are written to `/etc/exports.d/storage-console.exports` (kernel NFS) and `/etc/ganesha/storage-console.conf` (NFS-Ganesha, included from `ganesha.conf`; a backup of `ganesha.conf` is saved as `ganesha.conf.storage-console.bak` before the first change). Only the running server is reloaded, and a change it rejects is rolled back. Only one NFS server can run at a time.
 - **LXC containers**: the kernel NFS server needs the host kernel's `nfsd`, which containers can't use, so the option is disabled and NFS-Ganesha is used.

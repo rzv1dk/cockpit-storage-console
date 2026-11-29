@@ -24,7 +24,9 @@ jobs:
           bash -n scripts/deploy.sh
 
       - name: Run simulated safety tests
-        run: node tests/storage-console.test.js
+        run: |
+          node tests/storage-console.test.js
+          node tests/storage-transfer.test.js
 
       - name: Work out version
         id: ver

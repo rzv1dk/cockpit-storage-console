@@ -814,6 +814,109 @@ const NAS = (() => {
                 .then(out => out.trim() === "zfs", () => false)));
         return Object.fromEntries(paths.map((path, i) => [path, values[i]]));
     }
+    function exportUsers(users) {
+        return { format: "storage-console-users", version: 1, exportedAt: new Date().toISOString(),
+            users: users.map(u => ({
+                name: u.name, uid: u.uid, gid: u.gid, fullname: u.fullname,
+                home: u.home, shell: u.shell, primaryGroup: u.primaryGroup,
+                groups: [...(u.groups || [])], smb: u.smb,
+            })) };
+    }
+    function exportShares(shares) {
+        const safeParams = ["path", "comment", "read only", "guest ok", "browseable", "valid users",
+            "write list", "read list", "invalid users", "create mask", "directory mask",
+            "inherit permissions", "force user", "force group", "vfs objects",
+            "fruit:time machine", "fruit:time machine max size", "recycle:repository",
+            "recycle:keeptree", "recycle:versions", "recycle:touch"];
+        return { format: "storage-console-shares", version: 1, exportedAt: new Date().toISOString(),
+            shares: shares.map(s => ({
+                name: s.name, path: s.path, comment: s.comment, source: s.source,
+                everyone: s.everyone, permissions: { ...(s.perms || {}) }, guest: !!s.guest,
+                hidden: !!s.hidden, recycle: !!s.recycle, timeMachine: !!s.timeMachine,
+                timeMachineMaxSize: s.tmMaxSize || "", sambaSettings: Object.fromEntries(
+                    safeParams.filter(k => typeof s.params?.[k] === "string").map(k => [k, s.params[k]])),
+            })) };
+    }
+    function validateUserImport(data) {
+        if (!data || data.format !== "storage-console-users" || data.version !== 1 || !Array.isArray(data.users))
+            fail("Choose a Storage Console users export (format version 1).");
+        if (data.users.length > 500) fail("The import is limited to 500 users.");
+        return data.users;
+    }
+    async function importLookup(kind, value) {
+        try { return await run(["getent", kind, String(value)], { admin: false }) }
+        catch (e) { if (e.exitStatus === 2) return ""; throw e }
+    }
+    async function previewUserImport(data) {
+        const users = validateUserImport(data);
+        const [passwords, groups, samba] = await Promise.all([
+            run(["getent", "passwd"], { admin: false }),
+            run(["getent", "group"], { admin: false }),
+            run(["pdbedit", "-L"]).catch(() => fail("Cannot check existing Samba accounts. Install Samba and enable administrative access before importing users.")),
+        ]);
+        const accounts = parseColon(passwords), groupEntries = parseColon(groups);
+        const existingNames = new Set(accounts.map(f => f[0]));
+        const existingUids = new Set(accounts.map(f => Number(f[2])));
+        const existingGroups = new Set(groupEntries.map(f => f[0]));
+        const sambaNames = new Set(parseColon(samba).map(f => f[0]));
+        const seenNames = new Set(), plannedUids = new Set();
+        return users.map(u => {
+            const name = typeof u?.name === "string" ? u.name : "";
+            const row = { name: name || "(invalid name)", uid: u?.uid, home: u?.home, status: "ready", reason: "" };
+            if (existingNames.has(name)) return { ...row, status: "skip", reason: "User already exists; unchanged" };
+            if (seenNames.has(name)) return { ...row, status: "skip", reason: "Duplicate username in file" };
+            seenNames.add(name);
+            try {
+                checkName(name, "Username");
+                if (!Number.isInteger(u.uid) || u.uid < UID_MIN || u.uid > UID_MAX)
+                    fail(`UID must be an integer from ${UID_MIN} to ${UID_MAX}.`);
+                if (typeof u.fullname !== "string") fail("Full name is missing or invalid.");
+                checkText(u.fullname, "Full name");
+                if (typeof u.home !== "string") fail("Home path is missing.");
+                const home = normPath(u.home);
+                if (SYSTEM_DIRS.some(p => p !== "/" && (home === p || home.startsWith(p + "/"))))
+                    fail("Home path is inside a system directory.");
+                if (existingUids.has(u.uid) || plannedUids.has(u.uid)) fail("UID is already in use or duplicated in the file.");
+                if (existingGroups.has(name)) fail("A group with this username already exists.");
+                if (sambaNames.has(name)) fail("A Samba account with this name already exists; inspect it before importing.");
+                plannedUids.add(u.uid);
+                row.home = home;
+            } catch (e) { row.status = "skip"; row.reason = e.message }
+            return row;
+        });
+    }
+    async function importUsers(data) {
+        const preview = await previewUserImport(data);
+        const source = validateUserImport(data);
+        const results = [];
+        for (let i = 0; i < preview.length; i++) {
+            const row = preview[i], u = source[i];
+            if (row.status !== "ready") { results.push(row); continue }
+            try {
+                if (await importLookup("passwd", u.name)) {
+                    results.push({ ...row, status: "skip", reason: "User already exists; unchanged" }); continue;
+                }
+                if (await importLookup("passwd", u.uid)) {
+                    results.push({ ...row, status: "skip", reason: "UID is already in use" }); continue;
+                }
+                if (await importLookup("group", u.name)) {
+                    results.push({ ...row, status: "skip", reason: "A group with this username already exists" }); continue;
+                }
+                const samba = await run(["pdbedit", "-L"]);
+                if (parseColon(samba).some(f => f[0] === u.name)) {
+                    results.push({ ...row, status: "skip", reason: "A Samba account with this name already exists" }); continue;
+                }
+                // '!' is a locked password marker, not a credential; no home or Samba account is created.
+                await run(["useradd", "--no-create-home", "--user-group", "--password", "!",
+                    "--uid", String(u.uid), "--home-dir", row.home, "--shell", "/usr/sbin/nologin",
+                    "--comment", u.fullname, "--", u.name]);
+                results.push({ ...row, status: "created", reason: "Password locked; shell disabled; no home folder or SMB account created" });
+            } catch (e) {
+                results.push({ ...row, status: "failed", reason: `Check for a partially created account or group before retrying: ${e.message}` });
+            }
+        }
+        return results;
+    }
     const DEPENDENCIES = [
         { package: "findutils", label: "Folder browser", commands: ["find"] },
         { package: "util-linux", label: "Mount checks", commands: ["findmnt"] },
@@ -931,5 +1034,6 @@ const NAS = (() => {
         loadNfs, saveNfs, switchNfs, parseExports, nfsEnvironment,
         loadServices, serviceAction, installService, listDirs, loadHostHealth, folderPermissions, loadDataMounts,
         loadDependencies, installDependency, latestGithubRelease, compareRelease,
+        exportUsers, exportShares, validateUserImport, previewUserImport, importUsers,
     };
 })();
