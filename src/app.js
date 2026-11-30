@@ -1,7 +1,7 @@
 /* Storage Console – UI. Plain DOM; user data only ever goes into text nodes. */
 "use strict";
 
-const STORAGE_CONSOLE_VERSION = "0.2.12-local";
+const STORAGE_CONSOLE_VERSION = "0.2.12";
 
 /* ---------------- tiny DOM helpers ---------------- */
 
