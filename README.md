@@ -8,16 +8,17 @@ Storage Console is a [Cockpit](https://cockpit-project.org/) page for running a 
 - **Users**: create, edit and delete local accounts; set login and SMB passwords; specify an unused UID and home path; optionally create a private SMB home share; "file access only" accounts; sort by name, UID, GID and other columns.
 - **User groups**: create groups and manage their members. The `sudo` group is shown as *administrators*, and you can't lock yourself out of it.
 - **Shared folders (Samba)**: per-user and per-group Read only, Read/Write and Deny permissions; guest access; hidden shares; recycle bin; **Time Machine** targets with an optional size limit; folder sizes and free space on the volume; a folder picker with filtering and quick locations; sortable columns and a read-only filesystem ACL view.
-- **NFS**: per-folder NFS clients (read-only or read/write, root squashing, insecure ports). One list of exports is kept in sync for **both** the kernel NFS server and **NFS-Ganesha**, and you choose which one runs. The running server's configuration is the primary copy.
+- **NFS**: per-folder NFS clients (read-only or read/write, root squashing, insecure ports), shown in the Shared Folders table. One list of exports is kept in sync for **both** the kernel NFS server and **NFS-Ganesha**, and you choose which one runs. The running server's configuration is the primary copy.
 - **Services**: independently start/stop and enable/disable at boot smbd, nmbd, NFS, Avahi and WS-Discovery; install supported missing services and dependencies with confirmation (apt).
+- **Network bindings**: restrict where each file-sharing service listens or advertises itself. Service Status shows the configured binding. Choose interfaces in the Configure dialog; NFS-Ganesha binds to one address on the selected interface. These control local listeners, not client access.
 - **Containers**: detects LXC, where the kernel NFS server can't run, and uses NFS-Ganesha there.
 - **Storage Health**: optional read-only host-side ZFS and SMART report, including pool capacity, scrub results, disk errors, and stale-report warnings. Requires separate host setup described below.
-- **Settings**: check supported container dependencies and the latest published GitHub release. This check does not install updates; a local development build may differ from the release.
+- **Settings**: check supported container dependencies and the latest published GitHub release. Manual release checks do not install updates. The optional scheduler can install newer published releases on a daily, weekly or monthly schedule and is disabled by default.
 - **Export and import**: export users and share details as JSON; preview user imports and skip existing usernames. Imported users have locked passwords and a no-login shell; see the safety notes below.
 
 Privileged actions run through Cockpit's administrative access. Commands use argument arrays, and the few shell snippets are fixed scripts with arguments passed separately. Names and paths are checked before use.
 
-> **Testing status for v0.2.5:** simulated tests are included, but the interface has not yet been tested in a real browser and user creation/editing/importing has not been exercised against real accounts for this release.
+> **Testing status for the current development build:** simulated tests cover sorting, imports, service actions, network-binding validation/config generation and detected-interface targets. The interface has not yet been tested in a real browser, no binding has been applied to a live service, and no real account has been created or imported for this build.
 
 ## Requirements
 
@@ -132,3 +133,7 @@ git tag v1.0.0 && git push origin v1.0.0
 ## License
 
 [Apache License 2.0](LICENSE)
+
+### Optional GitHub update scheduler
+
+For a per-user Storage Console installation, install the scheduler helper with `sudo install -o root -g root -m 0755 host/storage-console-updater /usr/local/sbin/storage-console-updater`. In **Settings → Automatic GitHub updates**, enable the schedule and select the server-local time. Updates run as the selected non-root Cockpit user, verify the published SHA256 checksum over HTTPS, and preserve the previous UI under `~/.local/state/storage-console-updater/backups/`. System-wide packages are updated separately.

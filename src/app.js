@@ -1,7 +1,7 @@
 /* Storage Console – UI. Plain DOM; user data only ever goes into text nodes. */
 "use strict";
 
-const STORAGE_CONSOLE_VERSION = "0.2.5";
+const STORAGE_CONSOLE_VERSION = "0.2.12-local";
 
 /* ---------------- tiny DOM helpers ---------------- */
 
@@ -68,6 +68,9 @@ function field(label, ...ctl) {
 const helpText = t => h("div", { class: "help" }, t);
 function textIn(obj, key, attrs = {}) {
     return h("input", { type: "text", value: obj[key] ?? "", oninput: e => { obj[key] = e.target.value; attrs.onedit?.(e) }, ...attrs, onedit: null });
+}
+function textareaIn(obj, key, attrs = {}) {
+    return h("textarea", { rows: 4, value: obj[key] ?? "", oninput: e => { obj[key] = e.target.value }, ...attrs });
 }
 function checkIn(obj, key, label, onchange) {
     return h("label", { class: "check" },
@@ -141,8 +144,9 @@ function confirmModal(title, message, label, action, extra) {
 
 const S = {
     page: "overview", self: null, admin: null,
-    ids: null, shares: null, nfs: null, services: null, health: null, mounts: null, deps: null, err: {},
+    ids: null, shares: null, nfs: null, services: null, bindings: null, health: null, mounts: null, deps: null, err: {},
     release: null, releaseError: "", releaseBusy: false,
+    updateSchedule: null,
     sel: { users: new Set(), groups: new Set(), shares: new Set() },
     q: { users: "", groups: "", shares: "" },
     userSort: { key: "name", direction: "asc" },
@@ -153,8 +157,8 @@ const S = {
 };
 
 async function load(...what) {
-    if (!what.length) what = ["ids", "shares", "nfs", "services", "health", "mounts", "deps"];
-    const fns = { ids: NAS.loadIdentities, shares: NAS.loadShares, nfs: NAS.loadNfs, services: NAS.loadServices, health: NAS.loadHostHealth, mounts: NAS.loadDataMounts, deps: NAS.loadDependencies };
+    if (!what.length) what = ["ids", "shares", "nfs", "services", "bindings", "health", "mounts", "deps"];
+    const fns = { ids: NAS.loadIdentities, shares: NAS.loadShares, nfs: NAS.loadNfs, services: NAS.loadServices, bindings: NAS.loadBindings, health: NAS.loadHostHealth, mounts: NAS.loadDataMounts, deps: NAS.loadDependencies, updateSchedule: NAS.updateScheduleStatus };
     await Promise.all(what.map(async k => {
         try { S[k] = await fns[k](); delete S.err[k] } catch (e) { S.err[k] = e.message; S[k] = S[k] || null }
     }));
@@ -312,6 +316,46 @@ async function checkStorageRelease() {
     catch (e) { S.release = null; S.releaseError = e.message }
     finally { S.releaseBusy = false; render() }
 }
+const UPDATE_WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+function editUpdateSchedule(schedule) {
+    const form = { ...schedule, day: String(schedule.day), weekday: String(schedule.weekday) };
+    openModal({
+        title: "Storage Console automatic updates", saveLabel: "Save schedule",
+        render: draw => h("div", { class: "form" },
+            field("Enable", checkIn(form, "enabled", "Check GitHub and install newer releases", draw)),
+            form.enabled ? [
+                field("Frequency", selectIn(form, "frequency", [["daily", "Daily"], ["weekly", "Weekly"], ["monthly", "Monthly"]], draw)),
+                form.frequency === "weekly" ? field("Weekday", selectIn(form, "weekday", UPDATE_WEEKDAYS.map((name, i) => [String(i), name]))) : null,
+                form.frequency === "monthly" ? field("Day of month", selectIn(form, "day", Array.from({ length: 31 }, (_, i) => [String(i + 1), String(i + 1)])),
+                    helpText("Months without the selected date are skipped.")) : null,
+                field("Server local time", textIn(form, "time", { type: "time", required: true })),
+                helpText("Installs the published UI for your account after verifying SHA256SUMS over HTTPS. The previous UI is backed up. Checksums are not independent signatures."),
+            ] : null),
+        onSave: async () => {
+            await NAS.saveUpdateSchedule(S.self, { ...form, day: Number(form.day), weekday: Number(form.weekday) });
+            await load("updateSchedule");
+            toast("Storage Console update schedule saved.");
+        },
+    });
+}
+function updateSchedulePanel() {
+    const schedule = S.updateSchedule?.schedule;
+    const last = S.updateSchedule?.last;
+    const summary = schedule?.enabled ? [
+        schedule.frequency === "weekly" ? `Weekly on ${UPDATE_WEEKDAYS[schedule.weekday]}`
+            : schedule.frequency === "monthly" ? `Monthly on day ${schedule.day}` : "Daily",
+        ` at ${schedule.time} (server time), for ${schedule.user}.`,
+    ] : "Disabled.";
+    return h("div", { class: "panel" },
+        h("div", { class: "panel-title" }, icon("refresh"), "Automatic GitHub updates"),
+        h("div", { class: "panel-body" }, errBanner("updateSchedule"),
+            schedule ? h("p", {}, summary) : S.updateSchedule?.available === false ? helpText("The optional updater helper is not installed.") : null,
+            last ? h("p", {}, `Last run: ${new Date(last.at).toLocaleString()} · ${last.status}${last.latest ? ` (${last.latest})` : ""}`,
+                last.error ? h("div", { class: "err" }, last.error) : null) : null,
+            h("div", { class: "row" },
+                schedule ? btn("Configure schedule", () => editUpdateSchedule(schedule), { disabled: S.admin !== true || !S.self || S.self === "root" }) : null,
+                btn("Refresh status", () => load("updateSchedule")))));
+}
 function installDependency(dep) {
     openModal({
         title: `Install ${dep.package}`, size: "small", saveLabel: "Install",
@@ -345,6 +389,7 @@ PAGES.settings = () => {
                 btn(S.releaseBusy ? "Checking…" : "Check GitHub releases", checkStorageRelease, { ic: "refresh", disabled: S.releaseBusy }),
                 h("p", { class: "help" }, "Checks the latest published GitHub release. Checking does not install or replace this build."),
                 h("a", { href: "https://github.com/rzv1dk/cockpit-storage-console/releases", target: "_blank", rel: "noopener noreferrer" }, "View GitHub releases"))),
+        updateSchedulePanel(),
         h("div", { class: "panel" },
             h("div", { class: "panel-title" }, icon("download"), "NAS-container dependencies",
                 h("span", { class: "spacer" }), btn("Refresh", () => load("deps"), { ic: "refresh" })),
@@ -761,6 +806,19 @@ function exportFor(path) {
     return S.nfs?.exports.find(e => e.path === path.replace(/\/+$/, ""));
 }
 
+function nfsClientsCell(path) {
+    if (S.err.nfs || !S.nfs)
+        return h("td", { class: "muted", title: S.err.nfs || "" }, S.err.nfs ? "Unavailable" : "Loading…");
+    const normalized = path.replace(/\/+$/, "") || "/";
+    const external = (S.nfs.active || S.nfs.primary) === "ganesha" ? S.nfs.ganeshaSystem : S.nfs.system;
+    const rules = [...S.nfs.exports, ...(external || [])]
+        .filter(e => (e.path.replace(/\/+$/, "") || "/") === normalized)
+        .flatMap(e => e.rules);
+    const labels = [...new Set(rules.map(r => `${r.host} · ${r.rw ? "RW" : "RO"}`))];
+    return h("td", {}, labels.length ? h("div", { class: "tags" }, labels.map(label => badge(label, "info")))
+        : h("span", { class: "muted" }, "—"));
+}
+
 function sortedShares(shares, sort, sizes) {
     const value = s => {
         switch (sort.key) {
@@ -817,7 +875,7 @@ PAGES.shares = () => {
                 h("thead", {}, h("tr", {}, selHeader("shares", rows.filter(s => s.source === "registry").map(s => s.name)),
                     shareSortHeader("Share name", "name"), shareSortHeader("Path", "path"),
                     shareSortHeader("Size", "size"), shareSortHeader("Everyone access", "access"),
-                    shareSortHeader("Features", "features"), h("th", {}))),
+                     h("th", {}, "NFS Clients"), shareSortHeader("Features", "features"), h("th", {}))),
                 h("tbody", {}, rows.map(s => {
                     const editable = s.source === "registry";
                     const rules = Object.keys(s.perms).length;
@@ -826,8 +884,9 @@ PAGES.shares = () => {
                         h("td", {}, h("div", { class: "name" }, s.name), h("div", { class: "sub" }, s.comment || "—")),
                         h("td", { class: "mono" }, s.path),
                         sizeCell(s),
-                        h("td", {}, h("div", {}, `Everyone: ${ACCESS_LABEL[s.everyone]}`),
-                            rules ? h("div", { class: "sub" }, `${rules} user/group rule${rules > 1 ? "s" : ""}`) : null),
+                         h("td", {}, h("div", {}, `Everyone: ${ACCESS_LABEL[s.everyone]}`),
+                             rules ? h("div", { class: "sub" }, `${rules} user/group rule${rules > 1 ? "s" : ""}`) : null),
+                         nfsClientsCell(s.path),
                         h("td", {}, h("div", { class: "tags" },
                             s.hidden ? badge("Hidden") : null,
                             s.guest ? badge("Guest", "warn") : null,
@@ -1204,14 +1263,17 @@ function installService(s) {
     });
 }
 
-function serviceCard(units) {
+function serviceCard(units, showBindings = false) {
     if (!S.services) return h("div", { class: "panel" }, errBanner("services") || loading());
     const list = S.services.filter(s => units.includes(s.key));
     return h("div", { class: "panel" },
         h("div", { class: "panel-title" }, icon("power"), "Services"),
         h("table", { class: "grid" },
-            h("thead", {}, h("tr", {}, h("th", {}, "Service"), h("th", {}, "Status"), h("th", {}, "Starts at boot"), h("th", {}))),
-            h("tbody", {}, list.map(s => h("tr", {},
+            h("thead", {}, h("tr", {}, h("th", {}, "Service"), h("th", {}, "Status"), h("th", {}, "Starts at boot"),
+                showBindings ? h("th", {}, "Configured binding") : null, h("th", {}))),
+            h("tbody", {}, list.map(s => {
+                const binding = showBindings ? S.bindings?.find(b => b.units.includes(s.unit)) : null;
+                return h("tr", {},
                 h("td", {}, h("div", { class: "name" }, s.label), h("div", { class: "sub" }, `${s.desc} · ${s.unit}`),
                     s.alternatives?.length ? h("div", { class: "sub" }, `Also present: ${s.alternatives.join(", ")}`) : null),
                 h("td", {}, !s.installed ? badge("Not installed") : s.enabled === "masked"
@@ -1221,6 +1283,10 @@ function serviceCard(units) {
                 h("td", {}, s.installed ? switchIn(s.enabled === "enabled", on =>
                     act(() => NAS.serviceAction(s.unit, on ? "enable" : "disable"), `${s.label} ${on ? "enabled" : "disabled"}`, "services"),
                     S.admin === false || s.enabled === "masked" || s.enabled === "static") : null),
+                showBindings ? h("td", {},
+                    h("div", {}, s.installed ? bindingText(binding) : "—"),
+                    binding?.installed && binding.supported ? btn("Configure", () => bindingModal(binding),
+                        { disabled: S.admin !== true }) : null) : null,
                 h("td", { class: "act" }, !s.installed ? (s.pkg ? btn(S.installing.has(s.pkg) ? "Installing…" : `Install ${s.pkg}`, () => installService(s),
                     { kind: "primary", ic: "download", disabled: S.admin === false || S.installing.size > 0 }) : null)
                     : s.enabled !== "masked" ? [
@@ -1231,7 +1297,121 @@ function serviceCard(units) {
                     " ",
                     btn("Restart", () => confirmModal(`Restart ${s.label}`, `Restarting ${s.label} can disconnect clients.`, "Restart",
                         async () => { await NAS.serviceAction(s.unit, "restart"); await load("services") }), { disabled: S.admin === false || s.active !== "active" }),
-                ] : null))))));
+                ] : null));
+            }))));
+}
+
+const UNRESTRICTED_BINDING = "0.0.0.0/0 (all IPv4 interfaces)";
+
+function interfaceBindingLabel(target) {
+    return `${target.name} (${target.addresses.join(", ") || "no IP address"})`;
+}
+
+function bindingText(binding) {
+    if (!binding) return "Unavailable";
+    if (!binding.installed) return "—";
+    if (!binding.supported) return "Not supported";
+    if (binding.mode !== "restricted") return UNRESTRICTED_BINDING;
+    return binding.entries.map(value => {
+        const target = binding.targets.find(t => t.name === value || t.addresses.includes(value));
+        return target ? (target.name === value ? interfaceBindingLabel(target) : `${target.name} (${value})`) : value;
+    }).join(", ");
+}
+
+function bindingModal(b) {
+    const single = b.spec.max === 1;
+    const current = b.mode === "restricted" ? b.entries : [];
+    const targets = b.targets.map(target => {
+        const addresses = target.addresses;
+        const value = b.spec.allowInterface ? target.name
+            : addresses.find(address => current.includes(address)) || addresses.find(address => !address.includes(":")) || addresses[0];
+        return { label: interfaceBindingLabel(target), value, hint: !b.spec.allowInterface && value ? `Binds to ${value}` : "" };
+    });
+    const values = new Set(targets.map(target => target.value));
+    const existing = current.filter(value => !values.has(value))
+        .map(value => ({ label: value, value, hint: "Existing binding" }));
+    const selected = new Set(current);
+    let restricted = b.mode === "restricted";
+    const external = restricted && b.source !== "Storage Console";
+    openModal({
+        title: `${b.label} — Network binding`, saveLabel: "Apply binding", kind: "primary",
+        render: () => {
+            const preview = h("span", { "aria-live": "polite" });
+            const updatePreview = () => {
+                preview.textContent = restricted ? [...selected].join(", ") || "Select an interface"
+                    : external ? "Existing external restriction remains" : UNRESTRICTED_BINDING;
+            };
+            const inputs = [];
+            const choices = h("fieldset", { class: "binding-interface", disabled: !restricted },
+                h("legend", {}, single ? "Choose one interface" : "Choose interfaces"),
+                [...targets, ...existing].map(target => {
+                    const input = h("input", { type: single ? "radio" : "checkbox", name: "binding-target",
+                        checked: selected.has(target.value), disabled: !target.value, value: target.value,
+                        onchange: event => {
+                            if (single) selected.clear();
+                            if (event.target.checked) selected.add(target.value);
+                            else selected.delete(target.value);
+                            if (single) inputs.forEach(other => { other.checked = selected.has(other.value) });
+                            updatePreview();
+                        },
+                    });
+                    inputs.push(input);
+                    return h("label", { class: "binding-choice" }, input, target.label,
+                        target.hint ? h("small", {}, target.hint) : null);
+                }),
+                b.targetError ? helpText(`Interface detection failed: ${b.targetError}`) : null,
+                !targets.length && !b.targetError ? helpText("No interfaces detected.") : null);
+            updatePreview();
+            return h("div", { class: "binding-editor" },
+                h("div", { class: "binding-summary" },
+                    h("div", {}, h("strong", {}, "Current binding"), bindingText(b)),
+                    h("div", {}, h("strong", {}, "Proposed binding"), preview)),
+                h("label", { class: "binding-choice" }, h("input", { type: "checkbox", checked: restricted,
+                    onchange: event => { restricted = event.target.checked; choices.disabled = !restricted; updatePreview(); },
+                }), "Restrict to selected interfaces"),
+                choices,
+                external ? helpText(`This service has a restriction in ${b.source}. Clearing the checkbox only removes Storage Console settings.`) : null,
+                h("div", { class: "binding-impact" }, b.spec.warning));
+        },
+        onSave: async () => {
+            if (!restricted && external) throw new Error(`Remove the existing restriction in ${b.source} to allow all interfaces.`);
+            const next = [...selected];
+            if (restricted && b.mode === "restricted" && next.length === current.length &&
+                current.every(value => selected.has(value))) return;
+            if (restricted && (!next.length || next.length > b.spec.max))
+                throw new Error(single ? "Choose one binding target." : `Choose between 1 and ${b.spec.max} targets.`);
+            if (!restricted && b.mode === "all") return;
+            await NAS.saveBinding(b.key, restricted ? "restricted" : "all", next.join("\n"));
+            toast(`Network binding updated for ${b.label}`);
+            await load("bindings", "services");
+        },
+    });
+}
+
+function bindingPanel(keys) {
+    if (!S.bindings) return h("div", { class: "panel" }, errBanner("bindings") || loading());
+    const list = keys ? S.bindings.filter(b => keys.includes(b.key)) : S.bindings;
+    const rows = list.map(b => {
+        const listener = bindingText(b);
+        const source = !b.installed ? badge("Not installed", "bad")
+            : !b.supported ? badge("Not supported", "bad")
+                : h("span", { class: "muted" }, b.source || "default");
+        const action = btn(b.mode === "restricted" ? "Edit" : "Configure", () => bindingModal(b),
+            { disabled: S.admin !== true || !b.installed || !b.supported });
+        return h("tr", {},
+            h("td", {}, h("div", { class: "name" }, b.label), h("div", { class: "sub" }, b.note || "")),
+            h("td", {}, listener),
+            h("td", {}, source),
+            h("td", { class: "act" }, action));
+    });
+    return h("div", { class: "panel" },
+        h("div", { class: "panel-title" }, icon("shield"), "Network bindings",
+            h("span", { class: "muted" }, " · local listeners, not client permissions")),
+        h("div", { class: "panel-body" }, helpText(
+            "Restrict where a service listens or advertises itself. Share permissions, NFS exports and passwords still decide which clients can access data.")),
+        h("table", { class: "grid" },
+            h("thead", {}, h("tr", {}, h("th", {}, "Service"), h("th", {}, "Listener"), h("th", {}, "Source"), h("th", {}))),
+            h("tbody", {}, rows)));
 }
 
 PAGES.smb = () => {
@@ -1239,6 +1419,7 @@ PAGES.smb = () => {
     return [
         pageHead("Win/Mac (SMB)", "Windows, macOS and Linux connect to shared folders over SMB."),
         adminBanner(),
+        bindingPanel(["samba", "avahi", "wsdd"]),
         serviceCard(["smbd.service", "nmbd.service", "avahi-daemon.service", "wsdd.service"]),
         h("div", { class: "panel" },
             h("div", { class: "panel-title" }, icon("info"), "How to connect"),
@@ -1254,6 +1435,7 @@ PAGES.nfs = () => {
     const head = pageHead("NFS", "Exports for Linux/Unix clients. Edit a shared folder's NFS tab to change its clients.");
     const n = S.nfs;
     return [head, adminBanner(), errBanner("nfs"),
+        bindingPanel(["nfs"]),
         nfsServerPanel(),
         n ? h("div", { class: "panel" },
             h("div", { class: "panel-title" }, icon("nfs"), "Exports managed here", h("span", { class: "muted" }, ` · ${n.file}${n.ganesha?.configured ? ` + ${n.ganesha.file}` : ""}`)),
@@ -1287,7 +1469,8 @@ PAGES.nfs = () => {
 PAGES.services = () => [
     pageHead("Service Status", "File-sharing services on this server."),
     adminBanner(),
-    serviceCard(NAS_SERVICE_UNITS),
+    errBanner("bindings"),
+    serviceCard(NAS_SERVICE_UNITS, true),
 ];
 const NAS_SERVICE_UNITS = ["smbd.service", "nmbd.service", "nfs-server.service", "avahi-daemon.service", "wsdd.service"];
 
@@ -1304,6 +1487,7 @@ function route() {
     const p = cockpit.location.path[0];
     S.page = PAGES[p] ? p : "overview";
     render();
+    if (S.page === "settings") load("updateSchedule");
 }
 
 function watchSuperuser() {

@@ -6,13 +6,44 @@ const vm = require("vm");
 const assert = require("assert");
 const root = path.resolve(__dirname, "..");
 let calls = [], targetExists = true, liveHome = "/home/testuser", uidTaken = false;
+let smbInterfaces = "", smbBind = "";
+let failRestart = "";
+const files = {
+    "/etc/samba/smb.conf": "[global]\ninclude = registry\n",
+    "/etc/ganesha/ganesha.conf": "NFS_CORE_PARAM {\n    Protocols = 4;\n}\n%include \"/etc/ganesha/storage-console.conf\"\n",
+    "/etc/avahi/avahi-daemon.conf": "[server]\nuse-ipv4=yes\n\n[reflector]\nenable-reflector=no\n",
+    "/etc/wsdd-server/defaults": "WSDD_PARAMS=\"\"\n",
+};
 const rejected = code => Promise.reject({ exit_status: code, message: `exit ${code}` });
 const cockpit = {
     file(p) {
-        return { read: async () => p === "/etc/samba/smb.conf" ? "[global]\ninclude = registry\n" : null, close() {} };
+        return {
+            read: () => ({ then: resolve => Promise.resolve(resolve(files[p] ?? null, "old")), finally: fn => Promise.resolve(files[p] ?? null).finally(fn) }),
+            replace: async value => { files[p] = String(value); return "new" },
+            close() {},
+        };
     },
     spawn(argv) {
         calls.push(Array.from(argv));
+        if (argv[0] === "ls" && argv[2] === "/sys/class/net") return Promise.resolve("lo\neth0\ntailscale0\n");
+        if (argv[0] === "ip" && argv[1] === "-j" && argv[2] === "address")
+            return Promise.resolve(JSON.stringify([
+                { ifname: "lo" },
+                { ifname: "eth0", link_index: 10, addr_info: [{ family: "inet", local: "10.1.4.13", prefixlen: 26 }, { family: "inet6", local: "fe80::1", scope: "link" }] },
+                { ifname: "tailscale0", addr_info: [{ family: "inet", local: "100.81.46.83", prefixlen: 32 }] },
+            ]));
+        if (argv[0] === "mktemp") return Promise.resolve("/run/storage-console-binding.test\n");
+        if (argv[0] === "systemctl" && argv[1] === "restart" && argv[2] === failRestart) {
+            failRestart = "";
+            return rejected(1);
+        }
+        if (argv[0] === "testparm" && argv[2] === "--parameter-name=interfaces") return Promise.resolve(smbInterfaces);
+        if (argv[0] === "testparm" && argv[2] === "--parameter-name=bind interfaces only") return Promise.resolve(smbBind);
+        if (argv[0] === "systemctl" && argv[1] === "show") {
+            const unit = argv[argv.length - 1];
+            const missing = unit === "nfs-server.service" || unit === "wsdd.service";
+            return Promise.resolve(missing ? "LoadState=not-found\n" : "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n");
+        }
         if (argv[0] === "getent" && argv[1] === "passwd") {
             if (argv[2] === "testuser") return Promise.resolve(`testuser:x:1234:1234:Test:${liveHome}:/usr/sbin/nologin\n`);
             return uidTaken ? Promise.resolve("used") : rejected(2);
@@ -111,5 +142,99 @@ const user = { name: "testuser", password: "test", shell: "/usr/sbin/nologin", g
     calls = [];
     await NAS.serviceAction("smbd.service", "disable");
     assert.deepStrictEqual(calls.at(-1), ["systemctl", "disable", "smbd.service"]);
-    console.log("Simulated sorting, dependency, UID, home-path and service tests passed.");
+
+    // Network bindings are generated in memory only; no live service is changed.
+    assert.deepStrictEqual(Array.from(await NAS.validateBindingEntries("samba", "eth0 10.1.4.13 10.1.4.0/26"), e => e.kind),
+        ["interface", "ip", "cidr"]);
+    await assert.rejects(NAS.validateBindingEntries("samba", "bad$name"), /not a valid/);
+    await assert.rejects(NAS.validateBindingEntries("nfs", "eth0 10.1.4.13"), /at most 1/);
+    const rows = await NAS.loadBindings();
+    assert.deepStrictEqual(Array.from(rows, r => r.key), ["samba", "nfs", "avahi", "wsdd"]);
+    assert.strictEqual(rows.find(r => r.key === "nfs").supported, true);
+    const targets = await NAS.loadBindingTargets();
+    assert.deepStrictEqual(Array.from(targets, t => t.name), ["eth0", "tailscale0"]);
+    assert.strictEqual(targets[0].addresses[0], "10.1.4.13");
+    assert.strictEqual(targets[0].subnets[0], "10.1.4.0/26");
+    assert(rows.every(r => Array.isArray(r.targets)));
+
+    calls = []; smbInterfaces = "eth0"; smbBind = "yes";
+    await NAS.saveBinding("samba", "restricted", "eth0");
+    assert.match(files["/etc/samba/smb.conf"], /interfaces = eth0/);
+    assert.match(files["/etc/samba/smb.conf"], /bind interfaces only = yes/);
+    assert(calls.some(c => c[0] === "testparm"));
+    assert(calls.some(c => c[0] === "systemctl" && c[1] === "restart" && c[2] === "smbd.service"));
+    assert(calls.some(c => c[0] === "systemctl" && c[1] === "restart" && c[2] === "nmbd.service"));
+    calls = []; smbInterfaces = ""; smbBind = "no";
+    await NAS.saveBinding("samba", "all", "");
+    assert(!files["/etc/samba/smb.conf"].includes("Storage Console network binding"));
+    calls = [];
+    const originalSamba = files["/etc/samba/smb.conf"];
+    failRestart = "nmbd.service";
+    await assert.rejects(NAS.saveBinding("samba", "restricted", "eth0"), /Affected services recovered/);
+    assert.strictEqual(files["/etc/samba/smb.conf"], originalSamba);
+    assert.strictEqual(calls.filter(c => c[0] === "systemctl" && c[1] === "restart").length, 4);
+
+    calls = [];
+    await NAS.saveBinding("nfs", "restricted", "10.1.4.13");
+    assert.match(files["/etc/ganesha/ganesha.conf"], /Bind_addr = 10\.1\.4\.13;/);
+    assert(calls.some(c => c[0] === "systemctl" && c[1] === "restart" && c[2] === "nfs-ganesha.service"));
+
+    calls = [];
+    await NAS.saveBinding("avahi", "restricted", "eth0");
+    assert.match(files["/etc/avahi/avahi-daemon.conf"], /allow-interfaces=eth0/);
+
+    files["/etc/wsdd-server/defaults"] = "WSDD_PARAMS=\"-4\"\n";
+    calls = [];
+    await NAS.saveBinding("wsdd", "restricted", "eth0");
+    assert.match(files["/etc/wsdd-server/defaults"], /'-4' '--interface' 'eth0'/);
+    assert(calls.some(c => c[0] === "systemctl" && c[1] === "restart" && c[2] === "wsdd-server.service"));
+
+    ctx.captureModal = modal => { ctx.modal = modal; };
+    ctx.binding = rows.find(r => r.key === "nfs");
+    vm.runInContext("openModal = captureModal; bindingModal(binding)", ctx);
+    const nodes = node => node instanceof NodeMock ? [node, ...node.children.flatMap(nodes)] : [];
+    const editor = ctx.modal.render(() => {});
+    const choices = nodes(editor).filter(n => n.tag === "input" && n.name === "binding-target");
+    const toggle = nodes(editor).find(n => n.tag === "input" && n.type === "checkbox");
+    const fieldset = nodes(editor).find(n => n.tag === "fieldset");
+    assert(!toggle.checked);
+    assert.strictEqual(fieldset.disabled, true);
+    assert(JSON.stringify(editor).includes("eth0 (10.1.4.13)"));
+    assert(JSON.stringify(editor).includes("0.0.0.0/0"));
+    await ctx.modal.onSave();
+    toggle.events.change({ target: { checked: true } });
+    assert.strictEqual(fieldset.disabled, false);
+    assert.deepStrictEqual(choices.map(n => n.type), ["radio", "radio"]);
+    choices[0].events.change({ target: { checked: true } });
+    choices[1].events.change({ target: { checked: true } });
+    assert.strictEqual(choices[0].checked, false);
+    assert.strictEqual(choices[1].checked, true);
+    assert(!nodes(editor).some(n => n.tag === "textarea" || n.tag === "details"));
+    ctx.binding = { ...ctx.binding, mode: "restricted", entries: ["10.1.4.99"], source: "Storage Console" };
+    vm.runInContext("bindingModal(binding)", ctx);
+    const existing = nodes(ctx.modal.render()).find(n => n.tag === "input" && n.value === "10.1.4.99");
+    assert(existing.checked);
+    await ctx.modal.onSave();
+
+    ctx.binding = rows.find(r => r.key === "samba");
+    vm.runInContext("bindingModal(binding)", ctx);
+    const smbChoices = nodes(ctx.modal.render(() => {})).filter(n => n.name === "binding-target");
+    assert.strictEqual(smbChoices.length, 2);
+    assert(smbChoices.every(n => n.type === "checkbox"));
+    for (const input of smbChoices) {
+        input.checked = true;
+        input.events.change({ target: input });
+    }
+    assert(smbChoices[0].checked && smbChoices[1].checked);
+    const clients = vm.runInContext(`(() => {
+        S.nfs = { active: "ganesha", exports: [{ path: "/data", rules: [{ host: "10.0.0.1", rw: true }] }],
+            ganeshaSystem: [{ path: "/data/", rules: [{ host: "10.0.1.0/24", rw: false }] }],
+            system: [{ path: "/data", rules: [{ host: "other-backend", rw: true }] }] };
+        return [nfsClientsCell("/data/"), nfsClientsCell("/other")];
+    })()`, ctx);
+    assert(JSON.stringify(clients).includes("10.0.0.1 · RW"));
+    assert(JSON.stringify(clients).includes("10.0.1.0/24 · RO"));
+    assert(!JSON.stringify(clients).includes("other-backend"));
+    assert(JSON.stringify(clients[1]).includes("—"));
+    console.log("Simulated sorting, dependency, UID, home-path, service and network-binding tests passed.");
 })().catch(e => { console.error(e); process.exitCode = 1; });

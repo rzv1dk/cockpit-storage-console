@@ -1,0 +1,237 @@
+#!/usr/bin/python3 -I
+"""Schedule verified Storage Console UI updates for a non-root Cockpit account."""
+import ctypes
+import datetime
+import fcntl
+import gzip
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.parse
+import urllib.request
+
+REPO = "rzv1dk/cockpit-storage-console"
+RUNNER = "/usr/local/sbin/storage-console-updater"
+CRON = Path("/etc/cron.d/storage-console-update")
+LOCK = Path("/run/storage-console-schedule.lock")
+HEADER = '# Managed by Storage Console\nSHELL=/bin/sh\nPATH=/usr/bin:/bin\nMAILTO=""\n'
+USER = r"[a-z_][a-z0-9_-]{0,31}"
+SCHEDULE = re.compile(re.escape(HEADER) + r"(\d{1,2}) (\d{1,2}) (\*|\d{1,2}) \* (\*|[0-6]) (" +
+                      USER + ") " + re.escape(RUNNER) + r" run\n")
+FILES = {"app.js", "nas.js", "app.css", "index.html", "manifest.json"}
+MAX_ARCHIVE = 8 * 1024 * 1024
+
+
+def atomic_text(path, value, mode):
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".storage-console-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            os.fchmod(out.fileno(), mode)
+            out.write(value)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def schedule_status():
+    if CRON.is_symlink():
+        raise ValueError("The schedule file is a symlink.")
+    if not CRON.exists():
+        return {"enabled": False, "frequency": "daily", "time": "04:00", "weekday": 1, "day": 1}
+    match = SCHEDULE.fullmatch(CRON.read_text())
+    if not match:
+        raise ValueError("The existing schedule is not managed by Storage Console.")
+    minute, hour, day, weekday, user = match.groups()
+    frequency = "monthly" if day != "*" else "weekly" if weekday != "*" else "daily"
+    return {"enabled": True, "frequency": frequency, "time": f"{int(hour):02}:{int(minute):02}",
+            "weekday": 1 if weekday == "*" else int(weekday), "day": 1 if day == "*" else int(day),
+            "user": user}
+
+
+def schedule_text(user, spec):
+    if not re.fullmatch(USER, user) or pwd.getpwnam(user).pw_uid == 0:
+        raise ValueError("A non-root Cockpit account is required.")
+    when = re.fullmatch(r"([01][0-9]|2[0-3]):([0-5][0-9])", spec["time"])
+    frequency = spec["frequency"]
+    if not when or frequency not in ("daily", "weekly", "monthly"):
+        raise ValueError("Choose a valid frequency and HH:MM time.")
+    day, weekday = spec["day"], spec["weekday"]
+    if type(day) is not int or type(weekday) is not int or not 1 <= day <= 31 or not 0 <= weekday <= 6:
+        raise ValueError("Invalid weekday or monthly date.")
+    return HEADER + (f"{int(when[2])} {int(when[1])} {day if frequency == 'monthly' else '*'} * "
+                     f"{weekday if frequency == 'weekly' else '*'} {user} {RUNNER} run\n")
+
+
+def set_schedule(user, spec):
+    if not isinstance(spec, dict) or type(spec.get("enabled")) is not bool:
+        raise ValueError("Invalid schedule.")
+    with LOCK.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        schedule_status()
+        if spec["enabled"]:
+            if subprocess.run(["/usr/bin/systemctl", "is-active", "--quiet", "cron"]).returncode:
+                raise ValueError("Cron is not running.")
+            atomic_text(CRON, schedule_text(user, spec), 0o644)
+        else:
+            CRON.unlink(missing_ok=True)
+        return schedule_status()
+
+
+class HTTPSOnly(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme != "https":
+            raise ValueError("GitHub returned a non-HTTPS redirect.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch(url, size):
+    opener = urllib.request.build_opener(HTTPSOnly())
+    request = urllib.request.Request(url, headers={"User-Agent": "storage-console-updater"})
+    with opener.open(request, timeout=30) as response:
+        data = response.read(size + 1)
+    if len(data) > size:
+        raise ValueError("GitHub response exceeds the download limit.")
+    return data
+
+
+def version(text):
+    match = re.fullmatch(r"v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-local)?", text)
+    if not match:
+        raise ValueError("Invalid Storage Console version.")
+    return tuple(map(int, match.groups()))
+
+
+def plugin_version(blob):
+    match = re.search(rb'(?m)^const STORAGE_CONSOLE_VERSION = "([^"]+)";$', blob)
+    if not match:
+        raise ValueError("The plugin version could not be read.")
+    return match[1].decode("ascii")
+
+
+def release_files(tag):
+    name = f"cockpit-storage-console-{tag[1:]}.tar.gz"
+    url = f"https://github.com/{REPO}/releases/download/{tag}/"
+    sums = fetch(url + "SHA256SUMS", 128 * 1024).decode("ascii")
+    matches = re.findall(r"(?m)^([a-fA-F0-9]{64}) [ *]" + re.escape(name) + r"$", sums)
+    blob = fetch(url + name, MAX_ARCHIVE)
+    if len(matches) != 1 or hashlib.sha256(blob).hexdigest() != matches[0].lower():
+        raise ValueError("The plugin archive checksum did not match.")
+    with gzip.GzipFile(fileobj=io.BytesIO(blob)) as stream:
+        expanded = stream.read(MAX_ARCHIVE + 1)
+    if len(expanded) > MAX_ARCHIVE:
+        raise ValueError("The expanded plugin archive is too large.")
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(expanded), mode="r:") as archive:
+        for item in archive:
+            if item.name == "storage-console" and item.isdir():
+                continue
+            parent, _, short = item.name.rpartition("/")
+            if parent != "storage-console" or short not in FILES or short in files or not item.isfile():
+                raise ValueError("Unexpected path or file type in the plugin archive.")
+            files[short] = archive.extractfile(item).read()
+    if set(files) != FILES or plugin_version(files["app.js"]) != tag[1:]:
+        raise ValueError("The archive does not contain the complete matching release.")
+    if not isinstance(json.loads(files["manifest.json"]).get("menu"), dict):
+        raise ValueError("Invalid Cockpit plugin manifest.")
+    return files
+
+
+def exchange(first, second):
+    """Atomic directory switch on Linux; if unsupported, leave the active plugin intact."""
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    if rename(-100, os.fsencode(first), -100, os.fsencode(second), 2) != 0:
+        errno = ctypes.get_errno()
+        raise OSError(errno, os.strerror(errno))
+
+
+def install_release(plugin, backup_dir, files):
+    if plugin.is_symlink() or {path.name for path in plugin.iterdir()} != FILES:
+        raise ValueError("The active plugin directory contains unexpected entries.")
+    if any(path.is_symlink() or not path.is_file() for path in plugin.iterdir()):
+        raise ValueError("The active plugin directory contains a link or non-file entry.")
+    backup_dir.mkdir(mode=0o700, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=".storage-console-staged-", dir=plugin.parent))
+    backup = backup_dir / (datetime.datetime.now().strftime("%Y%m%d-%H%M%S-") + stage.name.rsplit("-", 1)[1])
+    switched = False
+    try:
+        for name, data in files.items():
+            with (stage / name).open("xb") as output:
+                output.write(data)
+                output.flush()
+                os.fsync(output.fileno())
+        stage.chmod(0o755)
+        exchange(stage, plugin)
+        switched = True
+        try:
+            os.rename(stage, backup)
+        except OSError:
+            exchange(stage, plugin)
+            switched = False
+            raise
+    finally:
+        if not switched:
+            shutil.rmtree(stage)
+    return str(backup)
+
+
+def user_paths():
+    if os.geteuid() == 0:
+        raise ValueError("Plugin updates run as the Cockpit account, never as root.")
+    home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+    plugin = home / ".local/share/cockpit/storage-console"
+    state = home / ".local/state/storage-console-updater"
+    return plugin, state
+
+
+def run_update(plugin, state):
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (state / "update.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = {"at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}
+        try:
+            installed = plugin_version((plugin / "app.js").read_bytes())
+            latest = json.loads(fetch(f"https://api.github.com/repos/{REPO}/releases/latest", MAX_ARCHIVE))
+            tag = latest["tag_name"]
+            if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) or latest.get("draft") or latest.get("prerelease"):
+                raise ValueError("GitHub did not return a stable release.")
+            result.update(installed=installed, latest=tag, status="current")
+            if version(tag) > version(installed):
+                result.update(status="updated", backup=install_release(plugin, state / "backups", release_files(tag)))
+        except Exception as exc:
+            result.update(status="error", error=str(exc))
+            raise
+        finally:
+            atomic_text(state / "last.json", json.dumps(result) + "\n", 0o600)
+
+
+def main(args):
+    if args == ["status"]:
+        return schedule_status()
+    if len(args) == 3 and args[0] == "schedule" and os.geteuid() == 0:
+        return set_schedule(args[1], json.loads(args[2]))
+    if args == ["last"]:
+        _, state = user_paths()
+        last = state / "last.json"
+        return json.loads(last.read_text()) if last.exists() else None
+    if args == ["run"]:
+        run_update(*user_paths())
+        return None
+    raise ValueError("Invalid Storage Console updater action.")
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(main(sys.argv[1:])))
+    except Exception as exc:
+        sys.exit(str(exc))

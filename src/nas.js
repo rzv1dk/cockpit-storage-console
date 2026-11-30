@@ -8,6 +8,7 @@
 
 const NAS = (() => {
     const NFS_FILE = "/etc/exports.d/storage-console.exports";
+    const UPDATER = "/usr/local/sbin/storage-console-updater";
     const UID_MIN = 1000, UID_MAX = 59999;
 
     /* ---------- process helpers ---------- */
@@ -28,6 +29,18 @@ const NAS = (() => {
         });
     }
     const tryRun = (argv, opts) => run(argv, opts).catch(() => "");
+
+    async function updateScheduleStatus() {
+        if (!await run(["test", "-x", UPDATER], { admin: false }).then(() => true, () => false))
+            return { available: false };
+        const [schedule, last] = await Promise.all([
+            run([UPDATER, "status"], { admin: false }),
+            tryRun([UPDATER, "last"], { admin: false }),
+        ]);
+        return { available: true, schedule: JSON.parse(schedule), last: last ? JSON.parse(last) : null };
+    }
+
+    const saveUpdateSchedule = (user, settings) => run([UPDATER, "schedule", user, JSON.stringify(settings)]);
 
     function readFile(path, admin = false) {
         const f = cockpit.file(path, admin ? { superuser: "require" } : {});
@@ -792,6 +805,342 @@ const NAS = (() => {
         await run(["systemctl", action, unit]);
     }
 
+    /* ---------- service network bindings ---------- */
+
+    // These restrict the local address a service listens/discovers on. They are
+    // not client ACLs: shares, exports and passwords still control access.
+    const BIND_START = "# Storage Console network binding (managed)";
+    const BIND_END = "# End Storage Console network binding";
+    const BIND_PATHS = {
+        samba: "/etc/samba/smb.conf",
+        nfs: "/etc/ganesha/ganesha.conf",
+        avahi: "/etc/avahi/avahi-daemon.conf",
+        wsddServer: "/etc/wsdd-server/defaults",
+        wsddLegacy: "/etc/default/wsdd",
+    };
+    const BIND_SPECS = {
+        samba: {
+            label: "interface name, IPv4/IPv6 address or local subnet", placeholder: "eth0\n10.1.4.13\n10.1.4.0/26",
+            help: "One entry per line (commas or spaces also work). Subnets select local addresses in that network; they do not allow clients.",
+            allowInterface: true, allowIp: true, allowCidr: true, max: 16,
+            units: ["smbd.service", "nmbd.service"], path: BIND_PATHS.samba,
+            warning: "Applies to both SMB and NetBIOS, which share smb.conf. Samba will be restarted if it is running.",
+        },
+        nfs: {
+            label: "one IPv4/IPv6 address", placeholder: "10.1.4.13",
+            help: "NFS-Ganesha binds one local address. Enter the address clients should use to reach this NAS.",
+            allowInterface: false, allowIp: true, allowCidr: false, max: 1,
+            units: ["nfs-ganesha.service"], path: BIND_PATHS.nfs,
+            warning: "NFS-Ganesha will be restarted if it is running. Exports are unchanged.",
+        },
+        avahi: {
+            label: "interface name", placeholder: "eth0",
+            help: "One interface per line. Avahi restricts mDNS/browsing to those interfaces; use its own config for other options.",
+            allowInterface: true, allowIp: false, allowCidr: false, max: 16,
+            units: ["avahi-daemon.service"], path: BIND_PATHS.avahi,
+            warning: "Avahi will be restarted if it is running.",
+        },
+        wsdd: {
+            label: "one interface name or IP address", placeholder: "eth0",
+            help: "WSD accepts one interface or address. Other existing WSDD_PARAMS are preserved.",
+            allowInterface: true, allowIp: true, allowCidr: false, max: 1,
+            units: ["wsdd-server.service"], path: BIND_PATHS.wsddServer,
+            warning: "WS-Discovery will be restarted if it is running.",
+        },
+    };
+    const IFACE_RE = /^[A-Za-z0-9_.:@-]{1,64}$/;
+
+    const isIPv4 = s => {
+        const p = String(s).split(".");
+        return p.length === 4 && p.every(x => /^(0|[1-9]\d{0,2})$/.test(x) && Number(x) <= 255);
+    };
+    const isIPv6 = s => {
+        if (!/^[0-9a-fA-F:.]+$/.test(String(s))) return false;
+        try { new URL(`http://[${s}]/`); return true } catch (_) { return false }
+    };
+    const isIp = s => isIPv4(s) || isIPv6(s);
+    const isCidr = s => {
+        const i = String(s).lastIndexOf("/");
+        if (i < 1) return false;
+        const base = s.slice(0, i), bits = s.slice(i + 1);
+        if (!/^\d{1,3}$/.test(bits)) return false;
+        const max = isIPv4(base) ? 32 : isIPv6(base) ? 128 : 0;
+        return max > 0 && Number(bits) <= max;
+    };
+    function shellWords(s) {
+        const out = []; let cur = "", quote = "";
+        for (const c of String(s || "")) {
+            if (quote) { if (c === quote) quote = ""; else cur += c }
+            else if (c === "'" || c === '"') quote = c;
+            else if (/\s/.test(c)) { if (cur) { out.push(cur); cur = "" } }
+            else cur += c;
+        }
+        if (cur) out.push(cur);
+        return out;
+    }
+    const shellQuote = s => "'" + String(s).replace(/'/g, "'\\''") + "'";
+
+    function stripManaged(text) {
+        const out = []; let inside = false;
+        for (const line of String(text).split("\n")) {
+            const t = line.trim();
+            if (t === BIND_START) { inside = true; continue }
+            if (inside && t === BIND_END) { inside = false; continue }
+            if (!inside) out.push(line);
+        }
+        return out.join("\n").replace(/\n{3,}/g, "\n\n");
+    }
+    function managedValue(text, re) {
+        let inside = false;
+        for (const line of String(text).split("\n")) {
+            const t = line.trim();
+            if (t === BIND_START) { inside = true; continue }
+            if (inside && t === BIND_END) break;
+            if (inside) { const m = re.exec(t); if (m) return m[1].trim() }
+        }
+        return "";
+    }
+    function linesFor(entries, render) {
+        return entries.length ? [BIND_START, ...render(entries), BIND_END] : [];
+    }
+    function insertInSection(text, section, block) {
+        const lines = stripManaged(text).split("\n");
+        const wanted = `[${section}]`.toLowerCase();
+        let start = -1, end = -1;
+        for (let i = 0; i < lines.length; i++) {
+            const t = lines[i].trim();
+            if (!/^\[[^\]]+\]/.test(t)) continue;
+            if (start < 0) { if (t.toLowerCase() === wanted) start = i; continue }
+            end = i; break;
+        }
+        if (start < 0) return [`[${section}]`, ...block, ""].concat(lines).join("\n");
+        if (end < 0) end = lines.length;
+        lines.splice(end, 0, ...block);
+        return lines.join("\n");
+    }
+    function insertInNamedBlock(text, name, block) {
+        const lines = stripManaged(text).split("\n");
+        const re = new RegExp(`^\\s*${name}\\s*{`, "i");
+        let start = -1, end = -1, depth = 0;
+        for (let i = 0; i < lines.length; i++) if (re.test(lines[i])) { start = i; depth = 1; break }
+        if (start >= 0) {
+            for (let i = start + 1; i < lines.length; i++) {
+                depth += (lines[i].match(/{/g) || []).length;
+                depth -= (lines[i].match(/}/g) || []).length;
+                if (depth <= 0) { end = i; break }
+            }
+        }
+        if (start >= 0 && end > start) { lines.splice(end, 0, ...block); return lines.join("\n") }
+        return lines.join("\n").replace(/\s*$/, "") + `\n\n${name} {\n${block.join("\n")}\n}\n`;
+    }
+    async function interfaceNames() {
+        const out = await tryRun(["ls", "-1", "/sys/class/net"], { admin: false });
+        return new Set(out.split("\n").map(s => s.trim()).filter(Boolean));
+    }
+    function subnetOf(cidr) {
+        const [addr, bitsText] = String(cidr || "").split("/");
+        if (!isIPv4(addr) || !/^\d{1,2}$/.test(bitsText || "")) return "";
+        const bits = Number(bitsText);
+        if (bits > 32) return "";
+        const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+        const ip = addr.split(".").reduce((n, x) => (((n << 8) + Number(x)) >>> 0), 0);
+        const net = (ip & mask) >>> 0;
+        return `${(net >>> 24) & 255}.${(net >>> 16) & 255}.${(net >>> 8) & 255}.${net & 255}/${bits}`;
+    }
+    async function loadBindingTargets() {
+        const interfaces = JSON.parse(await run(["ip", "-j", "address"], { admin: false }));
+        return interfaces.filter(i => i.ifname !== "lo").map(i => {
+            const addresses = (i.addr_info || []).filter(a => isIp(a.local) && a.scope !== "link");
+            return {
+                name: i.ifname, addresses: addresses.map(a => a.local),
+                subnets: [...new Set(addresses.filter(a => a.family === "inet")
+                    .map(a => subnetOf(`${a.local}/${a.prefixlen}`)).filter(Boolean))],
+            };
+        });
+    }
+    async function validateBindingEntries(key, raw) {
+        const spec = BIND_SPECS[key];
+        if (!spec) fail("Unknown service.");
+        const items = [...new Set(String(raw ?? "").split(/[\s,]+/).filter(Boolean))];
+        if (!items.length) fail("Enter at least one entry.");
+        if (items.length > spec.max) fail(`Use at most ${spec.max} entr${spec.max === 1 ? "y" : "ies"}.`);
+        const ifaces = spec.allowInterface ? await interfaceNames() : new Set();
+        return items.map(token => {
+            if (spec.allowIp && isIp(token)) return { kind: "ip", value: token };
+            if (spec.allowCidr && isCidr(token)) return { kind: "cidr", value: token };
+            if (spec.allowInterface && IFACE_RE.test(token)) {
+                if (ifaces.size && !ifaces.has(token)) fail(`Interface "${token}" was not found on this server.`);
+                return { kind: "interface", value: token };
+            }
+            fail(`"${token}" is not a valid ${spec.label}.`);
+        });
+    }
+    function wsddPath(unit) {
+        return unit === "wsdd-server.service" ? BIND_PATHS.wsddServer : BIND_PATHS.wsddLegacy;
+    }
+    async function sambaBinding(s) {
+        const base = {
+            key: "samba", label: "SMB / NetBIOS", units: ["smbd.service", "nmbd.service"],
+            installed: !!s?.installed, supported: true, spec: BIND_SPECS.samba,
+            note: "SMB and NetBIOS share one Samba configuration and are always restricted together.",
+        };
+        if (!base.installed) return { ...base, mode: "all", entries: [], source: "default" };
+        const [text, ifaceOut, bindOut] = await Promise.all([
+            readFile(BIND_PATHS.samba, true).catch(() => ""),
+            tryRun(["testparm", "-s", "--parameter-name=interfaces"], { admin: false }),
+            tryRun(["testparm", "-s", "--parameter-name=bind interfaces only"], { admin: false }),
+        ]);
+        const managed = managedValue(text, /^interfaces\s*=\s*(.*)$/i);
+        const effective = ifaceOut.trim().split(/\s+/).filter(Boolean);
+        const restricted = /^(yes|true|1)$/i.test(bindOut.trim()) && effective.length > 0;
+        return {
+            ...base, mode: restricted ? "restricted" : "all",
+            entries: managed ? managed.split(/\s+/).filter(Boolean) : effective,
+            source: managed ? "Storage Console" : effective.length ? "smb.conf" : "default",
+        };
+    }
+    async function nfsBinding(s) {
+        const supported = s?.backend === "ganesha";
+        const base = {
+            key: "nfs", label: "NFS-Ganesha", units: [s?.unit || "nfs-ganesha.service"],
+            installed: !!s?.installed, supported, spec: BIND_SPECS.nfs,
+            note: supported ? "One local IP address; kernel NFS cannot be bound this way."
+                : "Kernel NFS has no interface bind option. Use export client rules or switch to NFS-Ganesha.",
+        };
+        if (!base.installed || !supported) return { ...base, mode: "all", entries: [], source: "default" };
+        const text = await readFile(BIND_PATHS.nfs, true).catch(() => "");
+        const managed = managedValue(text, /^Bind_addr\s*=\s*([^;\s]+)\s*;/i);
+        const effective = (/^\s*Bind_addr\s*=\s*([^;\s]+)/im.exec(text) || [])[1] || "";
+        const address = managed || effective;
+        return {
+            ...base, mode: address && !["0.0.0.0", "::"].includes(address) ? "restricted" : "all",
+            entries: [managed || effective].filter(Boolean),
+            source: managed ? "Storage Console" : effective ? "ganesha.conf" : "default",
+        };
+    }
+    async function avahiBinding(s) {
+        const base = {
+            key: "avahi", label: "Bonjour / mDNS", units: ["avahi-daemon.service"],
+            installed: !!s?.installed, supported: true, spec: BIND_SPECS.avahi,
+            note: "Avahi accepts interface names only, not addresses or subnets.",
+        };
+        if (!base.installed) return { ...base, mode: "all", entries: [], source: "default" };
+        const text = await readFile(BIND_PATHS.avahi, true).catch(() => "");
+        const managed = managedValue(text, /^allow-interfaces\s*=\s*(.*)$/i);
+        const effective = (/^\s*allow-interfaces\s*=\s*(.*)$/im.exec(text) || [])[1] || "";
+        const entries = (managed || effective).split(/[\s,]+/).map(x => x.trim()).filter(Boolean);
+        return { ...base, mode: entries.length ? "restricted" : "all", entries, source: managed ? "Storage Console" : entries.length ? "avahi-daemon.conf" : "default" };
+    }
+    async function wsddBinding(s) {
+        const path = wsddPath(s?.unit || "wsdd-server.service");
+        const base = {
+            key: "wsdd", label: "WS-Discovery", units: [s?.unit || "wsdd-server.service"],
+            installed: !!s?.installed, supported: true, spec: BIND_SPECS.wsdd,
+            note: "WSD accepts one interface or address and keeps other WSDD_PARAMS.",
+        };
+        if (!base.installed) return { ...base, mode: "all", entries: [], source: "default" };
+        const text = await readFile(path, true).catch(() => "");
+        const managed = managedValue(text, /^WSDD_PARAMS=(.*)$/);
+        const words = wsddWords(managed || (/^\s*WSDD_PARAMS=(.*)$/m.exec(text) || [])[1] || "");
+        let entry = "";
+        for (let i = 0; i < words.length; i++) {
+            if (words[i] === "-i" || words[i] === "--interface") { entry = words[i + 1] || ""; break }
+            if (words[i].startsWith("--interface=")) { entry = words[i].slice("--interface=".length); break }
+        }
+        return { ...base, mode: entry ? "restricted" : "all", entries: entry ? [entry] : [], source: managed ? "Storage Console" : entry ? "wsdd defaults" : "default" };
+    }
+    function wsddWords(value) {
+        const outer = /^"((?:[^"\\]|\\.)*)"$/.exec(value.trim());
+        return shellWords(outer ? outer[1].replace(/\\([\\"])/g, "$1") : value);
+    }
+    async function loadBindings() {
+        const [services, discovery] = await Promise.all([loadServices(),
+            loadBindingTargets().then(targets => ({ targets }), e => ({ targets: [], targetError: e.message })),
+        ]);
+        const by = key => services.find(s => s.key === key);
+        const rows = await Promise.all([
+            sambaBinding(by("smbd.service")), nfsBinding(by("nfs-server.service")),
+            avahiBinding(by("avahi-daemon.service")), wsddBinding(by("wsdd.service")),
+        ]);
+        return rows.map(r => ({ ...r, ...discovery }));
+    }
+    async function applyBindingFile(path, before, text, units, validate) {
+        if (before === text) return { backup: null, restarted: [] };
+        const stamp = new Date().toISOString().replace(/[-:.TZ]/g, "") + "-" + Math.random().toString(36).slice(2, 8);
+        const backup = `/var/backups/storage-console/${path.split("/").pop()}.${stamp}`;
+        if (validate) {
+            const candidate = (await run(["mktemp", "/run/storage-console-binding.XXXXXXXX"])).trim();
+            try {
+                await writeFile(candidate, text);
+                await validate(candidate);
+            } finally { await run(["rm", "-f", "--", candidate]) }
+        }
+        await run(["install", "-d", "-m", "0700", "/var/backups/storage-console"]);
+        const running = [];
+        for (const unit of units) if ((await unitState(unit)).ActiveState === "active") running.push(unit);
+        const file = cockpit.file(path, { superuser: "require" });
+        const attempted = [];
+        let appliedTag;
+        try {
+            const snapshot = await new Promise((resolve, reject) =>
+                file.read().then((content, tag) => resolve({ content, tag }), reject));
+            if (snapshot.content !== before) fail("Configuration changed while preparing the binding. Reload and retry.");
+            await run(["cp", "-a", "--", path, backup]);
+            appliedTag = await file.replace(text, snapshot.tag);
+            for (const unit of running) {
+                attempted.push(unit);
+                await run(["systemctl", "restart", unit]);
+                if ((await unitState(unit)).ActiveState !== "active") fail(`${unit} did not reach active state.`);
+            }
+        } catch (e) {
+            if (appliedTag === undefined) throw e;
+            try { await file.replace(before, appliedTag) }
+            catch (restore) { throw new Error(`${e.message} Config restore failed: ${restore.message}. Backup: ${backup}`) }
+            const failures = [];
+            for (const unit of attempted) {
+                try {
+                    await run(["systemctl", "restart", unit]);
+                    if ((await unitState(unit)).ActiveState !== "active") failures.push(unit);
+                } catch (_) { failures.push(unit) }
+            }
+            throw new Error(`${e.message} Configuration restored. ${failures.length ? `Service recovery failed: ${failures.join(", ")}.` : "Affected services recovered."} Backup: ${backup}`);
+        } finally { file.close() }
+        return { backup, restarted: attempted };
+    }
+    async function saveBinding(key, mode, raw) {
+        if (!["all", "restricted"].includes(mode)) fail("Invalid binding mode.");
+        const row = (await loadBindings()).find(r => r.key === key);
+        if (!row || !row.installed || !row.supported) fail("This service is not installed or cannot be bound here.");
+        const spec = row.spec;
+        const path = key === "wsdd" ? wsddPath(row.units[0]) : spec.path;
+        const entries = mode === "restricted" ? await validateBindingEntries(key, raw) : [];
+        let text, validate;
+        const before = await readFile(path, true);
+        if (key === "samba") {
+            text = insertInSection(before, "global", linesFor(entries, es => [`    interfaces = ${es.map(x => x.value).join(" ")}`, "    bind interfaces only = yes"]));
+            validate = candidate => run(["testparm", "-s", "--", candidate]);
+        } else if (key === "nfs") {
+            text = insertInNamedBlock(before, "NFS_CORE_PARAM", linesFor(entries, es => [`    Bind_addr = ${es[0].value};`]));
+        } else if (key === "avahi") {
+            text = insertInSection(before, "server", linesFor(entries, es => [`allow-interfaces=${es.map(x => x.value).join(",")}`]));
+        } else if (key === "wsdd") {
+            const current = /^\s*WSDD_PARAMS=(.*)$/m.exec(before)?.[1] || "";
+            const kept = wsddWords(current).filter((w, i, a) =>
+                w !== "-i" && w !== "--interface" && !w.startsWith("--interface=") &&
+                a[i - 1] !== "-i" && a[i - 1] !== "--interface");
+            if (entries.length) kept.push("--interface", entries[0].value);
+            const line = `WSDD_PARAMS="${kept.map(shellQuote).join(" ").replace(/[\\"]/g, "\\$&")}"`;
+            const lines = stripManaged(before).split("\n");
+            const replacement = mode === "restricted" ? [BIND_START, line, BIND_END] : [line];
+            let done = false;
+            for (let i = 0; i < lines.length; i++) if (/^\s*WSDD_PARAMS=/.test(lines[i])) { lines.splice(i, 1, ...replacement); done = true; break }
+            if (!done) lines.push(...replacement);
+            text = lines.join("\n");
+        } else fail("Unknown service.");
+        const result = await applyBindingFile(path, before, text, row.units, validate);
+        return { key, mode, entries: entries.map(e => e.value), ...result };
+    }
+
     async function loadHostHealth() {
         const text = await readFile("/mnt/storage-console-host/health.json");
         if (!text) throw new Error("Host health feed is unavailable.");
@@ -1032,8 +1381,9 @@ const NAS = (() => {
         createGroup, setGroupMembers, deleteGroup,
         loadShares, saveShare, deleteShare,
         loadNfs, saveNfs, switchNfs, parseExports, nfsEnvironment,
-        loadServices, serviceAction, installService, listDirs, loadHostHealth, folderPermissions, loadDataMounts,
-        loadDependencies, installDependency, latestGithubRelease, compareRelease,
+        loadServices, serviceAction, installService, loadBindings, loadBindingTargets, saveBinding, validateBindingEntries,
+        listDirs, loadHostHealth, folderPermissions, loadDataMounts,
+        loadDependencies, installDependency, latestGithubRelease, compareRelease, updateScheduleStatus, saveUpdateSchedule,
         exportUsers, exportShares, validateUserImport, previewUserImport, importUsers,
     };
 })();
