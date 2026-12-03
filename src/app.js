@@ -1,7 +1,7 @@
 /* Storage Console – UI. Plain DOM; user data only ever goes into text nodes. */
 "use strict";
 
-const STORAGE_CONSOLE_VERSION = "0.2.12";
+const STORAGE_CONSOLE_VERSION = "0.2.14";
 
 /* ---------------- tiny DOM helpers ---------------- */
 
@@ -147,6 +147,7 @@ const S = {
     ids: null, shares: null, nfs: null, services: null, bindings: null, health: null, mounts: null, deps: null, err: {},
     release: null, releaseError: "", releaseBusy: false,
     updateSchedule: null,
+    smbProtocol: null,
     sel: { users: new Set(), groups: new Set(), shares: new Set() },
     q: { users: "", groups: "", shares: "" },
     userSort: { key: "name", direction: "asc" },
@@ -157,8 +158,11 @@ const S = {
 };
 
 async function load(...what) {
-    if (!what.length) what = ["ids", "shares", "nfs", "services", "bindings", "health", "mounts", "deps"];
-    const fns = { ids: NAS.loadIdentities, shares: NAS.loadShares, nfs: NAS.loadNfs, services: NAS.loadServices, bindings: NAS.loadBindings, health: NAS.loadHostHealth, mounts: NAS.loadDataMounts, deps: NAS.loadDependencies, updateSchedule: NAS.updateScheduleStatus };
+    if (!what.length) {
+        what = ["ids", "shares", "nfs", "services", "bindings", "health", "mounts", "deps"];
+        if (S.page === "smb" && S.admin === true) what.push("smbProtocol");
+    }
+    const fns = { ids: NAS.loadIdentities, shares: NAS.loadShares, nfs: NAS.loadNfs, services: NAS.loadServices, bindings: NAS.loadBindings, health: NAS.loadHostHealth, mounts: NAS.loadDataMounts, deps: NAS.loadDependencies, updateSchedule: NAS.updateScheduleStatus, smbProtocol: NAS.loadSmbProtocol };
     await Promise.all(what.map(async k => {
         try { S[k] = await fns[k](); delete S.err[k] } catch (e) { S.err[k] = e.message; S[k] = S[k] || null }
     }));
@@ -1414,11 +1418,39 @@ function bindingPanel(keys) {
             h("tbody", {}, rows)));
 }
 
+function smbProtocolPanel() {
+    const protocol = S.err.smbProtocol ? null : S.smbProtocol;
+    return h("div", { class: "panel" },
+        h("div", { class: "panel-title" }, icon("smb"), "SMB protocol"),
+        h("div", { class: "panel-body" }, S.admin !== true ? helpText("Turn on administrative access to read Samba’s configured protocol range.")
+            : [errBanner("smbProtocol"),
+            protocol ? [
+                h("p", {}, `Configured range: ${protocol.min} to ${protocol.max}`),
+                helpText("Clients negotiate the highest version they both support. The minimum applies to all SMB shares."),
+                btn("Configure SMB version", () => {
+                    const form = { min: protocol.managed ? protocol.min : "" };
+                    openModal({
+                        title: "SMB protocol", saveLabel: "Apply", kind: "primary",
+                        render: () => h("div", { class: "form" },
+                            field("Minimum SMB version", selectIn(form, "min", NAS.SMB_PROTOCOLS),
+                                helpText("The maximum stays as configured in Samba. Older clients may no longer connect.")),
+                            h("p", { class: "help" }, "Applying a change restarts SMB if it is running and can disconnect clients.")),
+                        onSave: async () => {
+                            await NAS.saveSmbProtocol(form.min);
+                            await load("smbProtocol");
+                            toast("SMB protocol settings saved.");
+                        },
+                    });
+                }, { disabled: S.admin !== true }),
+            ] : S.err.smbProtocol ? btn("Retry", () => load("smbProtocol")) : loading()]));
+}
+
 PAGES.smb = () => {
     const shares = S.shares?.shares || [];
     return [
         pageHead("Win/Mac (SMB)", "Windows, macOS and Linux connect to shared folders over SMB."),
         adminBanner(),
+        smbProtocolPanel(),
         bindingPanel(["samba", "avahi", "wsdd"]),
         serviceCard(["smbd.service", "nmbd.service", "avahi-daemon.service", "wsdd.service"]),
         h("div", { class: "panel" },
@@ -1487,6 +1519,7 @@ function route() {
     const p = cockpit.location.path[0];
     S.page = PAGES[p] ? p : "overview";
     render();
+    if (S.page === "smb" && S.admin === true) load("smbProtocol");
     if (S.page === "settings") load("updateSchedule");
 }
 

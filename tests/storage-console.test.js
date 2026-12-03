@@ -15,6 +15,7 @@ const files = {
     "/etc/wsdd-server/defaults": "WSDD_PARAMS=\"\"\n",
 };
 const rejected = code => Promise.reject({ exit_status: code, message: `exit ${code}` });
+let smbMax = "SMB3";
 const cockpit = {
     file(p) {
         return {
@@ -23,7 +24,7 @@ const cockpit = {
             close() {},
         };
     },
-    spawn(argv) {
+    spawn(argv, opts) {
         calls.push(Array.from(argv));
         if (argv[0] === "ls" && argv[2] === "/sys/class/net") return Promise.resolve("lo\neth0\ntailscale0\n");
         if (argv[0] === "ip" && argv[1] === "-j" && argv[2] === "address")
@@ -39,6 +40,13 @@ const cockpit = {
         }
         if (argv[0] === "testparm" && argv[2] === "--parameter-name=interfaces") return Promise.resolve(smbInterfaces);
         if (argv[0] === "testparm" && argv[2] === "--parameter-name=bind interfaces only") return Promise.resolve(smbBind);
+        if (argv[0] === "testparm" && argv[2]?.startsWith("--parameter-name=server ") && opts.superuser !== "require")
+            return Promise.reject(new Error("Samba registry permission denied"));
+        if (argv[0] === "testparm" && argv[2] === "--parameter-name=server max protocol") return Promise.resolve(smbMax);
+        if (argv[0] === "testparm" && argv[2] === "--parameter-name=server min protocol") {
+            const min = [...files[argv.at(-1)].matchAll(/server min protocol = (\w+)/g)].at(-1)?.[1] || "SMB2_02";
+            return Promise.resolve({ SMB3_11: "SMB3", SMB2_10: "SMB2" }[min] || min);
+        }
         if (argv[0] === "systemctl" && argv[1] === "show") {
             const unit = argv[argv.length - 1];
             const missing = unit === "nfs-server.service" || unit === "wsdd.service";
@@ -173,6 +181,21 @@ const user = { name: "testuser", password: "test", shell: "/usr/sbin/nologin", g
     await assert.rejects(NAS.saveBinding("samba", "restricted", "eth0"), /Affected services recovered/);
     assert.strictEqual(files["/etc/samba/smb.conf"], originalSamba);
     assert.strictEqual(calls.filter(c => c[0] === "systemctl" && c[1] === "restart").length, 4);
+
+    await NAS.saveBinding("samba", "restricted", "eth0");
+    await NAS.saveSmbProtocol("SMB3_00");
+    assert.match(files["/etc/samba/smb.conf"], /interfaces = eth0/);
+    assert.strictEqual((await NAS.loadSmbProtocol()).min, "SMB3_00");
+    assert((await NAS.loadSmbProtocol()).managed);
+    smbMax = "SMB2";
+    await assert.rejects(NAS.saveSmbProtocol("SMB3_11"), /maximum/);
+    assert.strictEqual((await NAS.loadSmbProtocol()).min, "SMB3_00");
+    smbMax = "SMB3";
+    await NAS.saveSmbProtocol("SMB3_11");
+    assert.strictEqual((await NAS.loadSmbProtocol()).min, "SMB3_11");
+    await NAS.saveSmbProtocol("");
+    assert.strictEqual((await NAS.loadSmbProtocol()).min, "SMB2_02");
+    assert.match(files["/etc/samba/smb.conf"], /interfaces = eth0/);
 
     calls = [];
     await NAS.saveBinding("nfs", "restricted", "10.1.4.13");

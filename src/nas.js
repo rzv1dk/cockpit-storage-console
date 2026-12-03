@@ -880,12 +880,12 @@ const NAS = (() => {
     }
     const shellQuote = s => "'" + String(s).replace(/'/g, "'\\''") + "'";
 
-    function stripManaged(text) {
+    function stripManaged(text, start = BIND_START, end = BIND_END) {
         const out = []; let inside = false;
         for (const line of String(text).split("\n")) {
             const t = line.trim();
-            if (t === BIND_START) { inside = true; continue }
-            if (inside && t === BIND_END) { inside = false; continue }
+            if (t === start) { inside = true; continue }
+            if (inside && t === end) { inside = false; continue }
             if (!inside) out.push(line);
         }
         return out.join("\n").replace(/\n{3,}/g, "\n\n");
@@ -903,8 +903,8 @@ const NAS = (() => {
     function linesFor(entries, render) {
         return entries.length ? [BIND_START, ...render(entries), BIND_END] : [];
     }
-    function insertInSection(text, section, block) {
-        const lines = stripManaged(text).split("\n");
+    function insertInSection(text, section, block, startMarker, endMarker) {
+        const lines = stripManaged(text, startMarker, endMarker).split("\n");
         const wanted = `[${section}]`.toLowerCase();
         let start = -1, end = -1;
         for (let i = 0; i < lines.length; i++) {
@@ -987,8 +987,8 @@ const NAS = (() => {
         if (!base.installed) return { ...base, mode: "all", entries: [], source: "default" };
         const [text, ifaceOut, bindOut] = await Promise.all([
             readFile(BIND_PATHS.samba, true).catch(() => ""),
-            tryRun(["testparm", "-s", "--parameter-name=interfaces"], { admin: false }),
-            tryRun(["testparm", "-s", "--parameter-name=bind interfaces only"], { admin: false }),
+            tryRun(["testparm", "-s", "--parameter-name=interfaces"]),
+            tryRun(["testparm", "-s", "--parameter-name=bind interfaces only"]),
         ]);
         const managed = managedValue(text, /^interfaces\s*=\s*(.*)$/i);
         const effective = ifaceOut.trim().split(/\s+/).filter(Boolean);
@@ -1084,7 +1084,7 @@ const NAS = (() => {
         try {
             const snapshot = await new Promise((resolve, reject) =>
                 file.read().then((content, tag) => resolve({ content, tag }), reject));
-            if (snapshot.content !== before) fail("Configuration changed while preparing the binding. Reload and retry.");
+            if (snapshot.content !== before) fail("Configuration changed while preparing the update. Reload and retry.");
             await run(["cp", "-a", "--", path, backup]);
             appliedTag = await file.replace(text, snapshot.tag);
             for (const unit of running) {
@@ -1107,6 +1107,47 @@ const NAS = (() => {
         } finally { file.close() }
         return { backup, restarted: attempted };
     }
+    const SMB_PROTOCOLS = [
+        ["", "Use existing Samba configuration"],
+        ["SMB2_02", "SMB 2.0.2"],
+        ["SMB2_10", "SMB 2.1"],
+        ["SMB3_00", "SMB 3.0"],
+        ["SMB3_02", "SMB 3.0.2"],
+        ["SMB3_11", "SMB 3.1.1"],
+    ];
+    const SMB_PROTOCOL_START = "# Storage Console SMB protocol";
+    const SMB_PROTOCOL_END = "# End Storage Console SMB protocol";
+    const managesSmbProtocol = text => (text || "").split("\n").some(line => line.trim() === SMB_PROTOCOL_START);
+    const canonicalSmbProtocol = value => ({ SMB2: "SMB2_10", SMB3: "SMB3_11" }[value] || value);
+    const smbProtocol = (which, path) =>
+        run(["testparm", "-s", `--parameter-name=server ${which} protocol`, "--", path])
+            .then(out => canonicalSmbProtocol(out.trim().toUpperCase()));
+
+    async function loadSmbProtocol() {
+        const path = BIND_PATHS.samba;
+        const [min, max, text] = await Promise.all([smbProtocol("min", path), smbProtocol("max", path), readFile(path, true)]);
+        return { min, max, managed: managesSmbProtocol(text) };
+    }
+
+    async function saveSmbProtocol(value) {
+        if (!SMB_PROTOCOLS.some(([protocol]) => protocol === value)) fail("Invalid minimum SMB version.");
+        const path = BIND_PATHS.samba;
+        const before = await readFile(path, true);
+        if (before === null) fail("Samba configuration was not found.");
+        if (!value && !managesSmbProtocol(before)) return;
+        const block = value ? [SMB_PROTOCOL_START, `    server min protocol = ${value}`, SMB_PROTOCOL_END] : [];
+        const text = insertInSection(before, "global", block, SMB_PROTOCOL_START, SMB_PROTOCOL_END);
+        await applyBindingFile(path, before, text, ["smbd.service"], async candidate => {
+            await run(["testparm", "-s", "--", candidate]);
+            const [min, max] = await Promise.all([smbProtocol("min", candidate), smbProtocol("max", candidate)]);
+            if (!value) return;
+            if (min !== value) fail("Another Samba setting overrides the selected minimum.");
+            const maxRank = SMB_PROTOCOLS.findIndex(([protocol]) => protocol === max);
+            if (maxRank < SMB_PROTOCOLS.findIndex(([protocol]) => protocol === value))
+                fail(`The selected minimum exceeds, or cannot be checked against, Samba's maximum (${max}).`);
+        });
+    }
+
     async function saveBinding(key, mode, raw) {
         if (!["all", "restricted"].includes(mode)) fail("Invalid binding mode.");
         const row = (await loadBindings()).find(r => r.key === key);
@@ -1382,6 +1423,7 @@ const NAS = (() => {
         loadShares, saveShare, deleteShare,
         loadNfs, saveNfs, switchNfs, parseExports, nfsEnvironment,
         loadServices, serviceAction, installService, loadBindings, loadBindingTargets, saveBinding, validateBindingEntries,
+        SMB_PROTOCOLS, loadSmbProtocol, saveSmbProtocol,
         listDirs, loadHostHealth, folderPermissions, loadDataMounts,
         loadDependencies, installDependency, latestGithubRelease, compareRelease, updateScheduleStatus, saveUpdateSchedule,
         exportUsers, exportShares, validateUserImport, previewUserImport, importUsers,
