@@ -1,7 +1,7 @@
 /* Storage Console – UI. Plain DOM; user data only ever goes into text nodes. */
 "use strict";
 
-const STORAGE_CONSOLE_VERSION = "0.2.14";
+const STORAGE_CONSOLE_VERSION = "0.2.22";
 
 /* ---------------- tiny DOM helpers ---------------- */
 
@@ -148,6 +148,8 @@ const S = {
     release: null, releaseError: "", releaseBusy: false,
     updateSchedule: null,
     smbProtocol: null,
+    chassis: null,
+    chassisSelection: null,
     sel: { users: new Set(), groups: new Set(), shares: new Set() },
     q: { users: "", groups: "", shares: "" },
     userSort: { key: "name", direction: "asc" },
@@ -159,10 +161,10 @@ const S = {
 
 async function load(...what) {
     if (!what.length) {
-        what = ["ids", "shares", "nfs", "services", "bindings", "health", "mounts", "deps"];
+        what = ["ids", "shares", "nfs", "services", "bindings", "health", "chassis", "mounts", "deps"];
         if (S.page === "smb" && S.admin === true) what.push("smbProtocol");
     }
-    const fns = { ids: NAS.loadIdentities, shares: NAS.loadShares, nfs: NAS.loadNfs, services: NAS.loadServices, bindings: NAS.loadBindings, health: NAS.loadHostHealth, mounts: NAS.loadDataMounts, deps: NAS.loadDependencies, updateSchedule: NAS.updateScheduleStatus, smbProtocol: NAS.loadSmbProtocol };
+    const fns = { ids: NAS.loadIdentities, shares: NAS.loadShares, nfs: NAS.loadNfs, services: NAS.loadServices, bindings: NAS.loadBindings, health: NAS.loadHostHealth, chassis: NAS.loadChassis, mounts: NAS.loadDataMounts, deps: NAS.loadDependencies, updateSchedule: NAS.updateScheduleStatus, smbProtocol: NAS.loadSmbProtocol };
     await Promise.all(what.map(async k => {
         try { S[k] = await fns[k](); delete S.err[k] } catch (e) { S.err[k] = e.message; S[k] = S[k] || null }
     }));
@@ -394,6 +396,7 @@ PAGES.settings = () => {
                 h("p", { class: "help" }, "Checks the latest published GitHub release. Checking does not install or replace this build."),
                 h("a", { href: "https://github.com/rzv1dk/cockpit-storage-console/releases", target: "_blank", rel: "noopener noreferrer" }, "View GitHub releases"))),
         updateSchedulePanel(),
+        dataMountsPanel(),
         h("div", { class: "panel" },
             h("div", { class: "panel-title" }, icon("download"), "NAS-container dependencies",
                 h("span", { class: "spacer" }), btn("Refresh", () => load("deps"), { ic: "refresh" })),
@@ -413,10 +416,162 @@ PAGES.settings = () => {
     ];
 };
 
+function dataMountsPanel() {
+    return h("div", { class: "panel" },
+        h("div", { class: "panel-title" }, icon("folder"), "Expected data mounts"),
+        h("div", { class: "panel-body" }, errBanner("mounts"),
+            S.mounts?.length ? S.mounts.map(({ path, type, actual, mounted }) =>
+                h("div", {}, h("code", {}, path), " ", badge(mounted ? `Mounted (${actual})`
+                    : actual ? `Found ${actual}; expected ${type}` : "Not mounted", mounted ? "ok" : "bad")))
+                : helpText("No data mounts configured."),
+            helpText("Configured paths appear in folder pickers when mounted. Home-folder changes under these paths require the expected mount."),
+            btn("Configure data mounts", () => {
+                const form = { mounts: (S.mounts || []).map(({ path, type }) => type ? `${path} | ${type}` : path).join("\n") };
+                openModal({
+                    title: "Expected data mounts", saveLabel: "Save",
+                    render: () => h("div", { class: "form" }, field("Mounts", textareaIn(form, "mounts",
+                        { placeholder: "/srv/data | ext4\n/mnt/archive" }),
+                        helpText("One absolute mount path per line. Add | and a filesystem type to check for that type."))),
+                    onSave: async () => { await NAS.saveDataMounts(form.mounts); await load("mounts"); },
+                });
+            }, { disabled: S.admin !== true || !S.mounts || !!S.err.mounts })));
+}
+
+const mountedPaths = () => S.err.mounts ? [] : (S.mounts || []).filter(m => m.mounted).map(m => m.path);
+
+function chassisPanel(chassis, data, stale) {
+    if (!chassis || S.err.chassis) return errBanner("chassis");
+    const svg = (tag, attrs, ...children) => {
+        const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+        for (const [key, value] of Object.entries(attrs)) el.setAttribute(key, value);
+        add(el, children);
+        return el;
+    };
+    const byId = new Map();
+    for (const pool of data?.pools || []) {
+        for (const disk of pool.disks || []) {
+            const id = /(?:^|\/)(wwn-0x[0-9a-f]+)(?:-part\d+)?$/i.exec(disk.path || "") ||
+                /(?:^|\/)(wwn-0x[0-9a-f]+)(?:-part\d+)?$/i.exec(disk.name || "");
+            if (id) {
+                const key = id[1].toLowerCase();
+                byId.set(key, { id: key, disk, pool: pool.name });
+            }
+        }
+    }
+    const bays = Array.from({ length: 5 }, (_, i) => {
+        const id = chassis.bays[i + 1];
+        const port = chassis.emptyPorts?.[i + 1];
+        const item = byId.get(id);
+        const disk = item?.disk;
+        if (!id) return { color: "unknown", status: port ? `Expected empty · SATA port ${port}` : "Unmapped", port };
+        if (stale) return { ...item, id, color: "unknown", status: "Health data unavailable or stale" };
+        if (!disk) return { id, color: "unknown", status: "Mapped drive not found in health report" };
+        const state = String(disk.state || "Unknown").toUpperCase();
+        const smart = String(disk.smart?.state || "Unknown").toUpperCase();
+        const errors = [disk.read_errors, disk.write_errors, disk.checksum_errors];
+        const fault = ["FAULTED", "UNAVAIL", "DEGRADED", "REMOVED"].includes(state) || smart === "FAILED" ||
+            errors.some(value => Number(value) > 0);
+        const healthy = state === "ONLINE" && smart === "PASSED" &&
+            errors.every(value => value !== null && value !== undefined && value !== "" && Number(value) === 0);
+        const status = `${state} · SMART ${smart}${errors.some(value => Number(value) > 0) ? " · ZFS errors reported" : ""}`;
+        return { ...item, color: fault ? "fault" : healthy ? "healthy" : "unknown", status };
+    });
+    const unmapped = [...byId.values()].filter(item => !Object.values(chassis.bays).includes(item.id));
+    const configured = Object.keys(chassis.bays).length + Object.keys(chassis.emptyPorts || {}).length;
+    const occupiedBays = bays.filter(bay => !bay.port);
+    const chassisStatus = occupiedBays.some(bay => bay.color === "fault") ? badge("Fault", "bad")
+        : occupiedBays.length && occupiedBays.every(bay => bay.color === "healthy") && !unmapped.length
+            ? badge("Healthy", "ok") : badge("Health unavailable");
+    const model = `Minisforum ${chassis.model}`;
+    const smartDetails = h("div", { class: "n5-smart-panel", "aria-live": "polite" });
+    const controls = new Map();
+    function select(key) {
+        S.chassisSelection = key;
+        for (const [id, control] of controls) control.setAttribute("aria-pressed", String(id === key));
+        const bay = typeof key === "number" ? bays[key] : null;
+        const item = bay || byId.get(key);
+        const smart = item?.disk?.smart;
+        const fields = [
+            ["Result", smart?.state],
+            ["Model", smart?.model],
+            ["Disk type", smart?.disk_type && (smart.rotation_rpm ? `${smart.disk_type} · ${smart.rotation_rpm} RPM` : smart.disk_type)],
+            ["Capacity", smart?.capacity_bytes != null ? fmtBytes(smart.capacity_bytes) : null],
+            ["Power-on hours", smart?.hours],
+            ["Power cycles", smart?.power_cycles],
+            ["Temperature", smart?.temperature_c != null ? `${smart.temperature_c} °C` : null],
+            ["Power mode", smart?.power_mode],
+            ["SMART error log entries", smart?.logged_errors],
+            ["Reallocated sectors", smart?.reallocated_sectors],
+            ["Pending sectors", smart?.pending_sectors],
+            ["Reported uncorrectable errors", smart?.reported_uncorrectable],
+            ["Offline uncorrectable sectors", smart?.offline_uncorrectable],
+            ["Interface CRC errors", smart?.interface_crc_errors],
+            ["Report collected", data?.collected_at],
+        ];
+        smartDetails.replaceChildren(
+            h("strong", {}, bay ? `SMART — Bay ${key + 1}` : item ? `SMART — ${item.id}` : "SMART details"),
+            ...(!item ? [helpText("Select a caddy or a detected drive.")]
+                : !item.disk ? [helpText(bay?.port ? `Expected empty (SATA port ${bay.port}). No SMART data is assigned.`
+                    : bay && !bay.id ? "No drive has been assigned to this bay."
+                    : "The mapped drive isn’t in the current report.")]
+                    : [
+                        h("dl", { class: "n5-disk-details" }, fields.flatMap(([label, value]) =>
+                            [h("dt", {}, label), h("dd", {}, value === "" ? "Unavailable" : value ?? "Unavailable")])),
+                        ...(stale ? [helpText("Showing the last reported values. The report is stale or could not be refreshed.")] : []),
+                    ]));
+    }
+    const detectedDrives = unmapped.length ? h("div", {},
+        h("strong", {}, "Detected drives without a bay assignment"),
+        h("ul", { class: "n5-drive-list" }, unmapped.map(item => {
+            const control = btn(item.id, () => select(item.id), { kind: "small" });
+            controls.set(item.id, control);
+            return h("li", {}, control, " ", item.pool);
+        }))) : null;
+    const panel = h("div", { class: "panel" },
+        h("div", { class: "panel-title" }, icon("folder"), model, " · Front drive bays"),
+        h("div", { class: "panel-body n5-chassis" },
+            svg("svg", { viewBox: "0 0 360 318", role: "group", "aria-label": `${model} drive caddies` },
+                svg("rect", { x: 17, y: 10, width: 326, height: 292, rx: 21, fill: "#252832", stroke: "#6a7281", "stroke-width": 3 }),
+                svg("rect", { x: 29, y: 32, width: 302, height: 193, rx: 9, fill: "#15181e" }),
+                ...bays.map((bay, i) => {
+                    const { color, status } = bay;
+                    const x = 38 + i * 58;
+                    const label = `Bay ${i + 1}: ${status}`;
+                    const open = () => select(i);
+                    const caddy = svg("g", { class: "n5-bay", role: "button", tabindex: 0, "aria-label": label },
+                        svg("title", {}, `Bay ${i + 1}: ${status}`),
+                        svg("rect", { x, y: 43, width: 52, height: 170, rx: 5, class: `n5-caddy ${color}` }),
+                        svg("path", { d: `M${x + 9} 174h34v22h-34z`, fill: "#202532", opacity: ".65" }),
+                        svg("path", { d: `M${x + 14} 190h24`, stroke: "#d4dae2", "stroke-width": 2 }),
+                        svg("text", { x: x + 26, y: 161, fill: "#fff", "text-anchor": "middle" }, String(i + 1)));
+                    caddy.addEventListener("click", open);
+                    caddy.addEventListener("keydown", event => {
+                        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); open(); }
+                    });
+                    controls.set(i, caddy);
+                    return caddy;
+                }),
+                svg("rect", { x: 30, y: 235, width: 300, height: 55, rx: 8, fill: "#535c6d" }),
+                svg("rect", { x: 45, y: 248, width: 21, height: 12, rx: 2, fill: "#292e39" }),
+                ...bays.map(({ color }, i) => svg("circle", { cx: 89 + i * 16, cy: 254, r: 3, class: `n5-caddy ${color}` })),
+                svg("rect", { x: 263, y: 250, width: 18, height: 7, rx: 3, fill: "#222631" }),
+                svg("rect", { x: 291, y: 248, width: 23, height: 10, rx: 2, fill: "#222631" }),
+                svg("text", { x: 180, y: 278, fill: "#fff", "text-anchor": "middle", "font-size": 12 }, model)),
+            h("div", { class: "n5-sidebar" },
+                chassisStatus,
+                smartDetails,
+                configured < bays.length ? h("p", { class: "help" },
+                    configured ? `${bays.length - configured} bays don’t have a verified drive assignment.`
+                        : "Physical bay order isn’t verified yet. Detected drives are listed below.") : null,
+                detectedDrives)));
+    select(controls.has(S.chassisSelection) ? S.chassisSelection : null);
+    return panel;
+}
+
 PAGES.health = () => {
-    const head = pageHead("Storage Health", "Read-only status collected on the Proxmox host.", btn("Refresh", () => load("health", "mounts"), { ic: "refresh" }));
+    const head = pageHead("Storage Health", "Read-only status collected on the Proxmox host.", btn("Refresh", () => load("health", "chassis", "mounts"), { ic: "refresh" }));
     const data = S.health;
-    if (!data) return [head, errBanner("health") || h("div", { class: "empty" }, "Host health is unavailable.")];
+    if (!data) return [head, chassisPanel(S.chassis, null, true), dataMountsPanel(), errBanner("health") || h("div", { class: "empty" }, "Optional host health is unavailable.")];
     const when = Date.parse(data.collected_at || "");
     const stale = !Number.isFinite(when) || Date.now() - when > 45 * 60 * 1000 || when - Date.now() > 5 * 60 * 1000;
     return [head, errBanner("health"), errBanner("mounts"),
@@ -424,9 +579,8 @@ PAGES.health = () => {
             h("div", { class: "txt" }, stale ? "Status is stale or has an invalid timestamp. " : "",
                 `Host: ${data.host || "unknown"} · Collected: ${Number.isFinite(when) ? new Date(when).toLocaleString() : "unknown"}. `,
                 "The Refresh button reloads the latest host report; the host collects a new report every 15 minutes.")),
-        S.mounts ? h("div", { class: "panel" }, h("div", { class: "panel-title" }, icon("folder"), "Expected NAS data mounts"),
-            h("div", { class: "panel-body" }, Object.entries(S.mounts).map(([path, mounted]) =>
-                h("div", {}, h("code", {}, path), " ", badge(mounted ? "Mounted (ZFS)" : "Missing or not ZFS", mounted ? "ok" : "bad"))))) : null,
+        chassisPanel(S.chassis, data, stale || !!S.err.health),
+        dataMountsPanel(),
         data.pools.map(pool => {
             const space = pool.space;
             const scan = pool.scan || {};
@@ -662,7 +816,7 @@ function userModal(u) {
                 }),
                 !S.shares ? helpText("Share list is unavailable. Load Shared Folders before selecting an existing share.") : null) : null,
             isNew && m.homeMode !== "default" ? field("Home folder path", h("div", { class: "row" },
-                textIn(m, "homePath", { placeholder: "/mnt/local-zfs1/Data1/username", spellcheck: "false" }),
+                textIn(m, "homePath", { placeholder: "/srv/data/username", spellcheck: "false" }),
                 btn("Browse parent…", () => {
                     if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(m.name)) {
                         toast("Enter a valid username before choosing a home parent folder.", true);
@@ -670,15 +824,15 @@ function userModal(u) {
                     }
                     browseFolder(m.homePath || "/mnt", p => chooseHomeParent(p, redraw));
                 }),
-                m.homeMode !== "existing" ? btn("Use local-zfs1/Data1", () => chooseHomeParent("/mnt/local-zfs1/Data1", redraw)) : null),
+                m.homeMode !== "existing" ? mountedPaths().map(path => btn(`Use ${path}`, () => chooseHomeParent(path, redraw))) : null),
                 helpText("The full path includes the new home folder name. Choosing a parent appends the username; you can edit the path."),
                 helpText(m.homeMode === "private"
                     ? "Choose a new path with an existing parent; a same-named SMB share restricted to this user will be created. Existing folders are not accepted."
                     : "Specify the exact Linux home path. Existing folders and permissions are not changed now. If the user is later deleted with the home-removal option, that folder and its files could be deleted.")) : null,
             !isNew ? field("Home folder path", h("div", { class: "row" },
-                textIn(m, "homePath", { placeholder: "/mnt/local-zfs1/Data1/username", spellcheck: "false" }),
+                textIn(m, "homePath", { placeholder: "/srv/data/username", spellcheck: "false" }),
                 btn("Browse existing…", () => browseFolder(m.homePath || "/mnt", p => { m.homePath = p; redraw() })),
-                btn("Use local-zfs1/Data1", () => chooseHomeParent("/mnt/local-zfs1/Data1", redraw))),
+                mountedPaths().map(path => btn(`Use ${path}`, () => chooseHomeParent(path, redraw)))),
                 helpText("Changing the account path does not move files, modify an existing folder's ownership or permissions, or change SMB shares."),
                 checkIn(m, "createHomeIfMissing", "Create a new empty private folder if the path does not exist"),
                 checkIn(m, "confirmHomeChange", "I understand that existing files will not be moved or deleted"),
@@ -1120,7 +1274,7 @@ function browseFolder(start, onPick) {
         render: draw => {
             redraw = draw;
             const shown = (st.dirs || []).filter(d => (st.hidden || !d.startsWith(".")) && d.toLowerCase().includes(st.filter.toLowerCase()));
-            const shortcuts = [...new Set(["/mnt/local-zfs1/Data1", "/mnt/local-zfs2/Data1", ...(S.shares?.shares || []).map(s => s.path).filter(Boolean)])];
+            const shortcuts = [...new Set([...mountedPaths(), ...(S.shares?.shares || []).map(s => s.path).filter(Boolean)])];
             return h("div", { class: "browser" },
                 h("div", { class: "row" }, h("span", { class: "muted" }, "Quick locations:"),
                     shortcuts.map(p => btn(p, () => go(p), { kind: "small" }))),
@@ -1170,6 +1324,13 @@ function shareModal(s, startTab) {
         ? { name: "", comment: "", path: suggestBase() + "/", everyone: "none", perms: S.self ? { [S.self]: "rw" } : {}, guest: false, hidden: false, recycle: true, timeMachine: false, tmMaxSize: "", vfs: [], params: {} }
         : { ...structuredClone({ ...s, params: undefined }), params: s.params };
     m._filter = { type: "all", q: "" };
+    m.smbEncryption ??= "";
+    m.smbAccessEnum ??= "";
+    const smbShareOptions = (key, options) => {
+        const value = m[key];
+        return selectIn(m, key, options.some(([v]) => v === value) ? options
+            : [...options, [value, `Keep existing setting (${value})`]]);
+    };
     const folder = { create: true, group: "" };
     const origExport = !isNew ? exportFor(s.path) : null;
     m.nfs = structuredClone(origExport?.rules || []);
@@ -1203,6 +1364,15 @@ function shareModal(s, startTab) {
                 ] : null),
         },
         { id: "perm", label: "Permissions", render: redraw => permMatrix(m, redraw) },
+        {
+            id: "smb", label: "SMB", render: () => h("div", { class: "form" },
+                field("SMB encryption", smbShareOptions("smbEncryption", [
+                    ["", "Inherit server setting"], ["required", "Require encryption"],
+                ]), helpText("Clients need SMB 3 encryption support to open this share.")),
+                field("Share visibility", smbShareOptions("smbAccessEnum", [
+                    ["", "Inherit server setting"], ["yes", "Hide from users without access"], ["no", "Do not filter by access"],
+                ]), helpText("Filters share listings based on Samba share permissions. It does not change who can access the share."))),
+        },
         {
             id: "adv", label: "Advanced", render: redraw => h("div", { class: "form" },
                 field("Network browsing", checkIn(m, "hidden", "Hide this folder (users must type its name)")),
@@ -1426,7 +1596,9 @@ function smbProtocolPanel() {
             : [errBanner("smbProtocol"),
             protocol ? [
                 h("p", {}, `Configured range: ${protocol.min} to ${protocol.max}`),
+                h("p", {}, `Server signing: ${protocol.signing} · Server encryption: ${protocol.encryption} · Multichannel: ${protocol.multichannel}`),
                 helpText("Clients negotiate the highest version they both support. The minimum applies to all SMB shares."),
+                h("div", { class: "row" },
                 btn("Configure SMB version", () => {
                     const form = { min: protocol.managed ? protocol.min : "" };
                     openModal({
@@ -1442,6 +1614,22 @@ function smbProtocolPanel() {
                         },
                     });
                 }, { disabled: S.admin !== true }),
+                btn("Configure SMB signing", () => {
+                    const form = { signing: protocol.signingManaged ? "mandatory" : "" };
+                    openModal({
+                        title: "SMB signing", saveLabel: "Apply", kind: "primary",
+                        render: () => h("div", { class: "form" },
+                            field("Server signing", selectIn(form, "signing", [
+                                ["", "Use existing Samba configuration"], ["mandatory", "Require signing"],
+                            ]), helpText("Requiring signing protects against tampering. Clients must support signing to connect.")),
+                            helpText("Applying a change restarts SMB if it is running and can disconnect clients.")),
+                        onSave: async () => {
+                            await NAS.saveSmbSigning(form.signing);
+                            await load("smbProtocol");
+                            toast("SMB signing settings saved.");
+                        },
+                    });
+                })),
             ] : S.err.smbProtocol ? btn("Retry", () => load("smbProtocol")) : loading()]));
 }
 

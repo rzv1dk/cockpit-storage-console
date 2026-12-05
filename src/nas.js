@@ -178,11 +178,7 @@ const NAS = (() => {
             path = normPath(homePath);
             if (SYSTEM_DIRS.some(p => p !== "/" && (path === p || path.startsWith(p + "/"))))
                 fail("Choose a home folder outside system directories.");
-            for (const mount of ["/mnt/local-zfs1/Data1", "/mnt/local-zfs2/Data1"]) {
-                if (path === mount || path.startsWith(mount + "/"))
-                    if ((await run(["findmnt", "-n", "-o", "FSTYPE", "--mountpoint", mount], { admin: false })
-                        .catch(() => "")).trim() !== "zfs") fail(`Required ZFS data mount ${mount} is not mounted.`);
-            }
+            await requireDataMount(path);
             if (homeMode === "existing" || homeMode === "private") {
                 if (!home) fail("Creating a home folder is required for this option.");
                 const shares = await loadShares();
@@ -252,10 +248,7 @@ const NAS = (() => {
                 fail("Choose a home folder outside system directories.");
             const live = (await run(["getent", "passwd", name], { admin: false })).trim().split(":");
             if (live.length < 7 || live[5] !== current.home) fail("The account's home has changed since this form was opened. Refresh and try again.");
-            for (const mount of ["/mnt/local-zfs1/Data1", "/mnt/local-zfs2/Data1"])
-                if (newHome === mount || newHome.startsWith(mount + "/"))
-                    if ((await run(["findmnt", "-n", "-o", "FSTYPE", "--mountpoint", mount], { admin: false }).catch(() => "")).trim() !== "zfs")
-                        fail(`Required ZFS data mount ${mount} is not mounted.`);
+            await requireDataMount(newHome);
             let isDir = false;
             try { await run(["test", "-d", newHome]); isDir = true }
             catch (e) { if (e.exitStatus !== 1) throw e }
@@ -347,6 +340,8 @@ const NAS = (() => {
             path: p.path || "", comment: p.comment || "",
             everyone, perms,
             guest: truthy(p["guest ok"] ?? p.public),
+            smbEncryption: p["server smb encrypt"] ?? p["smb encrypt"] ?? "",
+            smbAccessEnum: p["access based share enum"] ?? "",
             hidden: (p.browseable ?? p.browsable) !== undefined && !truthy(p.browseable ?? p.browsable),
             recycle: vfs.includes("recycle"),
             timeMachine: truthy(p["fruit:time machine"]),
@@ -385,6 +380,23 @@ const NAS = (() => {
             fail("Nobody would have access. Give at least one user or group Read or Read/Write, or allow everyone.");
         if (s.tmMaxSize && !/^\d+(\.\d+)?\s*[KMGT]?B?$/i.test(s.tmMaxSize)) fail("Time Machine size must look like 500G or 2T.");
 
+        const existing = s.params || {};
+        const shareOptions = {};
+        if (s.smbEncryption !== undefined && s.smbEncryption !== (existing["server smb encrypt"] ?? existing["smb encrypt"] ?? "")) {
+            if (!["", "required"].includes(s.smbEncryption)) fail("Invalid SMB encryption setting.");
+            if (s.smbEncryption === "required") {
+                const [encryption, max] = await Promise.all([sambaSetting("server smb encrypt"), smbProtocol("max")]);
+                if (["off", "no", "disabled"].includes(encryption.toLowerCase()) || !max.startsWith("SMB3"))
+                    fail("This share requires SMB 3 and server-wide encryption negotiation.");
+            }
+            shareOptions["server smb encrypt"] = s.smbEncryption || null;
+            shareOptions["smb encrypt"] = null;
+        }
+        if (s.smbAccessEnum !== undefined && s.smbAccessEnum !== (existing["access based share enum"] ?? "")) {
+            if (!["", "yes", "no"].includes(s.smbAccessEnum)) fail("Invalid SMB share visibility setting.");
+            shareOptions["access based share enum"] = s.smbAccessEnum || null;
+        }
+
         if (folder && folder.create) {
             await run(["mkdir", "-p", "--", path]);
             if (folder.group) {
@@ -401,6 +413,7 @@ const NAS = (() => {
             "read only": s.everyone === "rw" ? "no" : "yes",
             "guest ok": s.guest ? "yes" : "no",
             browseable: s.hidden ? "no" : "yes",
+            ...shareOptions,
             "valid users": s.everyone === "none" ? [...ro, ...rw].join(" ") : null,
             "write list": s.everyone !== "rw" && rw.length ? rw.join(" ") : null,
             "read list": s.everyone === "rw" && ro.length ? ro.join(" ") : null,
@@ -418,7 +431,6 @@ const NAS = (() => {
         const vfs = [...(s.timeMachine ? ["catia", "fruit", "streams_xattr"] : []), ...others, ...(s.recycle ? ["recycle"] : [])];
         set["vfs objects"] = vfs.length ? vfs.join(" ") : null;
 
-        const existing = (s.params) || {};
         if (isNew) await run(["net", "conf", "addshare", s.name, path, "writeable=N", "guest_ok=N"]);
         for (const [k, v] of Object.entries(set)) {
             if (v === null) {
@@ -820,14 +832,14 @@ const NAS = (() => {
     };
     const BIND_SPECS = {
         samba: {
-            label: "interface name, IPv4/IPv6 address or local subnet", placeholder: "eth0\n10.1.4.13\n10.1.4.0/26",
+            label: "interface name, IPv4/IPv6 address or local subnet", placeholder: "eth0\n192.0.2.10\n192.0.2.0/24",
             help: "One entry per line (commas or spaces also work). Subnets select local addresses in that network; they do not allow clients.",
             allowInterface: true, allowIp: true, allowCidr: true, max: 16,
             units: ["smbd.service", "nmbd.service"], path: BIND_PATHS.samba,
             warning: "Applies to both SMB and NetBIOS, which share smb.conf. Samba will be restarted if it is running.",
         },
         nfs: {
-            label: "one IPv4/IPv6 address", placeholder: "10.1.4.13",
+            label: "one IPv4/IPv6 address", placeholder: "192.0.2.10",
             help: "NFS-Ganesha binds one local address. Enter the address clients should use to reach this NAS.",
             allowInterface: false, allowIp: true, allowCidr: false, max: 1,
             units: ["nfs-ganesha.service"], path: BIND_PATHS.nfs,
@@ -1117,16 +1129,39 @@ const NAS = (() => {
     ];
     const SMB_PROTOCOL_START = "# Storage Console SMB protocol";
     const SMB_PROTOCOL_END = "# End Storage Console SMB protocol";
-    const managesSmbProtocol = text => (text || "").split("\n").some(line => line.trim() === SMB_PROTOCOL_START);
+    const SMB_SIGNING_START = "# Storage Console SMB signing";
+    const SMB_SIGNING_END = "# End Storage Console SMB signing";
+    const hasMarker = (text, marker) => (text || "").split("\n").some(line => line.trim() === marker);
+    const managesSmbProtocol = text => hasMarker(text, SMB_PROTOCOL_START);
     const canonicalSmbProtocol = value => ({ SMB2: "SMB2_10", SMB3: "SMB3_11" }[value] || value);
+    const sambaSetting = (key, path = BIND_PATHS.samba) =>
+        run(["testparm", "-s", `--parameter-name=${key}`, "--", path]).then(out => out.trim());
     const smbProtocol = (which, path) =>
-        run(["testparm", "-s", `--parameter-name=server ${which} protocol`, "--", path])
-            .then(out => canonicalSmbProtocol(out.trim().toUpperCase()));
+        sambaSetting(`server ${which} protocol`, path).then(out => canonicalSmbProtocol(out.toUpperCase()));
 
     async function loadSmbProtocol() {
         const path = BIND_PATHS.samba;
-        const [min, max, text] = await Promise.all([smbProtocol("min", path), smbProtocol("max", path), readFile(path, true)]);
-        return { min, max, managed: managesSmbProtocol(text) };
+        const [min, max, signing, encryption, multichannel, text] = await Promise.all([
+            smbProtocol("min"), smbProtocol("max"), sambaSetting("server signing"), sambaSetting("server smb encrypt"),
+            sambaSetting("server multi channel support"), readFile(path, true),
+        ]);
+        return { min, max, signing, encryption, multichannel, managed: managesSmbProtocol(text),
+            signingManaged: hasMarker(text, SMB_SIGNING_START) };
+    }
+
+    async function saveSmbSigning(value) {
+        if (!["", "mandatory"].includes(value)) fail("Invalid SMB signing setting.");
+        const path = BIND_PATHS.samba;
+        const before = await readFile(path, true);
+        if (before === null) fail("Samba configuration was not found.");
+        if (!value && !hasMarker(before, SMB_SIGNING_START)) return;
+        const block = value ? [SMB_SIGNING_START, "    server signing = mandatory", SMB_SIGNING_END] : [];
+        const text = insertInSection(before, "global", block, SMB_SIGNING_START, SMB_SIGNING_END);
+        await applyBindingFile(path, before, text, ["smbd.service"], async candidate => {
+            const effective = await sambaSetting("server signing", candidate);
+            if (value && !["mandatory", "required"].includes(effective.toLowerCase()))
+                fail("Another Samba setting overrides required signing.");
+        });
     }
 
     async function saveSmbProtocol(value) {
@@ -1189,6 +1224,44 @@ const NAS = (() => {
         if (data.version !== 1 || !Array.isArray(data.pools)) throw new Error("Host health feed has an unsupported format.");
         return data;
     }
+    async function loadChassis() {
+        const yaml = await readFile("/etc/storage-console/chassis.yaml");
+        if (yaml !== null) {
+            if (yaml.length > 8192) fail("The chassis configuration exceeds 8 KiB.");
+            const parsed = await run(["python3", "-I", "-c",
+                "import json, sys, yaml; print(json.dumps(yaml.safe_load(sys.stdin)))"],
+                { admin: false, input: yaml });
+            const config = JSON.parse(parsed);
+            if (config?.image !== "minisforum-n5-front" || !config.bays ||
+                typeof config.bays !== "object" || Array.isArray(config.bays))
+                fail("Choose the minisforum-n5-front image and provide a bay mapping.");
+            const bays = {}, emptyPorts = {}, ports = new Set();
+            for (const [bay, drive] of Object.entries(config.bays)) {
+                if (!/^[1-5]$/.test(bay) || !drive || !Number.isInteger(drive.sata_port) ||
+                    drive.sata_port < 1 || drive.sata_port > 5 || ports.has(drive.sata_port))
+                    fail("Each configured bay must have a unique SATA port from 1 to 5.");
+                ports.add(drive.sata_port);
+                if (drive.wwn === null) emptyPorts[bay] = drive.sata_port;
+                else bays[bay] = drive.wwn;
+            }
+            return validateChassis(config.model, bays, emptyPorts);
+        }
+        const text = await readFile("/etc/storage-console/chassis.json");
+        if (!text) return null;
+        const { model, bays = {} } = JSON.parse(text);
+        return validateChassis(model, bays, {});
+    }
+    function validateChassis(model, bays, emptyPorts) {
+        if (!["N5", "N5 Pro", "N5 Air", "N5 Max"].includes(model) ||
+            !bays || typeof bays !== "object" || Array.isArray(bays))
+            fail("Invalid N5 chassis configuration.");
+        const ids = Object.entries(bays);
+        if (ids.some(([bay, id]) => !/^[1-5]$/.test(bay) || typeof id !== "string" ||
+            !/^wwn-0x[0-9a-f]+$/i.test(id)) ||
+            new Set(ids.map(([, id]) => id.toLowerCase())).size !== ids.length)
+            fail("Use a unique whole-disk WWN for each mapped bay (1–5).");
+        return { model, bays: Object.fromEntries(ids.map(([bay, id]) => [bay, id.toLowerCase()])), emptyPorts };
+    }
     async function folderPermissions(path, admin) {
         path = normPath(path);
         const stat = await run(["stat", "-Lc", "Owner: %U (UID %u)\nGroup: %G (GID %g)\nMode: %a (%A)", "--", path], { admin });
@@ -1197,12 +1270,50 @@ const NAS = (() => {
         catch (_) { acl = "ACL details unavailable (getfacl missing or access denied)."; }
         return { stat, acl };
     }
+    const DATA_MOUNTS_FILE = "/etc/storage-console/data-mounts.conf";
+
+    function parseDataMounts(text) {
+        const mounts = new Map();
+        for (const line of (text || "").split("\n")) {
+            if (!line.trim() || line.trimStart().startsWith("#")) continue;
+            const [raw, type = "", ...extra] = line.trim().split("|").map(part => part.trim());
+            if (extra.length || !raw.startsWith("/") || /[\x00-\x1f]/.test(raw) ||
+                raw.split("/").some(part => part === "." || part === "..") || !/^[a-zA-Z0-9._-]*$/.test(type))
+                fail("Enter one absolute mount path per line, optionally followed by | and a filesystem type.");
+            const path = raw.replace(/\/+/g, "/").replace(/\/$/, "");
+            if (!path || mounts.has(path)) fail("Mount paths must be unique and cannot be /.");
+            mounts.set(path, type);
+        }
+        return mounts;
+    }
+
+    const configuredDataMounts = async () => parseDataMounts(await readFile(DATA_MOUNTS_FILE));
+    const mountType = path => tryRun(["findmnt", "-n", "-o", "FSTYPE", "--mountpoint", path], { admin: false })
+        .then(out => out.trim());
+
+    async function requireDataMount(path) {
+        path = path.replace(/\/+/g, "/").replace(/\/\.(?=\/|$)/g, "");
+        for (const [mount, type] of await configuredDataMounts()) {
+            if (path !== mount && !path.startsWith(mount + "/")) continue;
+            const actual = await mountType(mount);
+            if (!actual || (type && type !== actual))
+                fail(`Required data mount ${mount}${type ? ` (${type})` : ""} is unavailable.`);
+        }
+    }
+
     async function loadDataMounts() {
-        const paths = ["/mnt/local-zfs1/Data1", "/mnt/local-zfs2/Data1"];
-        const values = await Promise.all(paths.map(path =>
-            run(["findmnt", "-n", "-o", "FSTYPE", "--mountpoint", path], { admin: false })
-                .then(out => out.trim() === "zfs", () => false)));
-        return Object.fromEntries(paths.map((path, i) => [path, values[i]]));
+        return Promise.all([...await configuredDataMounts()].map(async ([path, type]) => {
+            const actual = await mountType(path);
+            return { path, type, actual, mounted: !!actual && (!type || actual === type) };
+        }));
+    }
+
+    async function saveDataMounts(text) {
+        const mounts = parseDataMounts(text);
+        await run(["install", "-d", "-m", "0755", "/etc/storage-console"]);
+        const content = [...mounts].map(([path, type]) => type ? `${path} | ${type}` : path).join("\n");
+        await writeFile(DATA_MOUNTS_FILE, `# Storage Console expected data mounts\n${content}\n`);
+        await run(["chmod", "0644", DATA_MOUNTS_FILE]);
     }
     function exportUsers(users) {
         return { format: "storage-console-users", version: 1, exportedAt: new Date().toISOString(),
@@ -1214,6 +1325,7 @@ const NAS = (() => {
     }
     function exportShares(shares) {
         const safeParams = ["path", "comment", "read only", "guest ok", "browseable", "valid users",
+            "access based share enum", "server smb encrypt", "smb encrypt",
             "write list", "read list", "invalid users", "create mask", "directory mask",
             "inherit permissions", "force user", "force group", "vfs objects",
             "fruit:time machine", "fruit:time machine max size", "recycle:repository",
@@ -1423,8 +1535,8 @@ const NAS = (() => {
         loadShares, saveShare, deleteShare,
         loadNfs, saveNfs, switchNfs, parseExports, nfsEnvironment,
         loadServices, serviceAction, installService, loadBindings, loadBindingTargets, saveBinding, validateBindingEntries,
-        SMB_PROTOCOLS, loadSmbProtocol, saveSmbProtocol,
-        listDirs, loadHostHealth, folderPermissions, loadDataMounts,
+        SMB_PROTOCOLS, loadSmbProtocol, saveSmbProtocol, saveSmbSigning,
+        listDirs, loadHostHealth, loadChassis, folderPermissions, loadDataMounts, saveDataMounts,
         loadDependencies, installDependency, latestGithubRelease, compareRelease, updateScheduleStatus, saveUpdateSchedule,
         exportUsers, exportShares, validateUserImport, previewUserImport, importUsers,
     };

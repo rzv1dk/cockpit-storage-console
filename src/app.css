@@ -110,6 +110,22 @@ svg.ic { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor
 .search input { padding-left: 28px; width: 220px; }
 .search svg.ic { position: absolute; left: 8px; top: 50%; transform: translateY(-50%); color: var(--muted); width: 14px; height: 14px; }
 
+.n5-chassis { display: flex; flex-wrap: wrap; gap: 16px 24px; align-items: flex-start; }
+.n5-chassis > svg { width: min(100%, 360px); height: auto; }
+.n5-sidebar { flex: 1 1 240px; min-width: 0; }
+.n5-smart-panel { margin: 12px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius); overflow-wrap: anywhere; }
+.n5-caddy.unknown { fill: #555e6d; stroke: #8892a2; }
+.n5-caddy.healthy { fill: #247744; stroke: #66d88c; }
+.n5-caddy.fault { fill: #a62b38; stroke: #ff8691; }
+.n5-bay { cursor: pointer; }
+.n5-bay:hover .n5-caddy, .n5-bay:focus .n5-caddy, .n5-bay[aria-pressed="true"] .n5-caddy { stroke: #fff; stroke-width: 2; }
+.n5-drive-list { list-style: none; margin: 8px 0; padding: 0; }
+.n5-drive-list li { margin: 4px 0; overflow-wrap: anywhere; }
+.n5-drive-list button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
+.n5-disk-details { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 12px; }
+.n5-disk-details dt { font-weight: 600; }
+.n5-disk-details dd { margin: 0; overflow-wrap: anywhere; }
+
 table.grid { width: 100%; border-collapse: collapse; }
 table.grid th, table.grid td { padding: 8px 12px; text-align: left; border-bottom: 1px solid var(--line-2); vertical-align: middle; }
 table.grid th { background: var(--panel-2); font-weight: 600; color: var(--muted); font-size: 12px; white-space: nowrap; position: sticky; top: 0; }

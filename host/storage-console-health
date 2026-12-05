@@ -13,7 +13,7 @@ def command(args, timeout=20):
 
 def smart(path):
     try:
-        result = command(["/usr/sbin/smartctl", "-j", "-H", "-n", "standby", path], 15)
+        result = command(["/usr/sbin/smartctl", "-j", "-a", "-n", "standby", path], 15)
         data = json.loads(result.stdout)
         passed = data.get("smart_status", {}).get("passed")
         mode = data.get("power_mode", {}).get("name", "")
@@ -25,7 +25,26 @@ def smart(path):
             state = "STANDBY"
         else:
             state = "UNKNOWN"
-        return {"state": state, "power_mode": mode}
+        rpm = data.get("rotation_rate")
+        protocol = data.get("device", {}).get("protocol")
+        counters = {
+            5: "reallocated_sectors", 187: "reported_uncorrectable", 197: "pending_sectors",
+            198: "offline_uncorrectable", 199: "interface_crc_errors",
+        }
+        details = {
+            "model": data.get("model_name") or data.get("scsi_model_name"),
+            "disk_type": "NVMe SSD" if protocol == "NVMe" else "HDD" if rpm else "SSD" if rpm == 0 else None,
+            "rotation_rpm": rpm,
+            "capacity_bytes": data.get("user_capacity", {}).get("bytes"),
+            "hours": data.get("power_on_time", {}).get("hours"),
+            "temperature_c": data.get("temperature", {}).get("current"),
+            "power_cycles": data.get("power_cycle_count"),
+            "logged_errors": data.get("ata_smart_error_log", {}).get("summary", {}).get("count"),
+        }
+        for attribute in data.get("ata_smart_attributes", {}).get("table", []):
+            if attribute.get("id") in counters:
+                details[counters[attribute["id"]]] = attribute.get("raw", {}).get("value")
+        return {"state": state, "power_mode": mode, **{k: v for k, v in details.items() if v is not None}}
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return {"state": "UNKNOWN", "power_mode": ""}
 

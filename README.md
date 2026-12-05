@@ -71,6 +71,8 @@ scripts/deploy.sh --uninstall nas1
 
 ## Setup notes
 
+- **Expected data mounts**: configure this server's mount points in **Settings → Expected data mounts**. An optional filesystem type (for example `/srv/data | ext4`) makes the check stricter. Mounted locations become folder shortcuts; creating or changing a home under a configured path requires that mount. Fresh installs have no configured data mounts. The optional Proxmox health feed is independent.
+
 - **Home folders:** editing a user's home path does not move files or change existing folder ownership, permissions, or SMB share settings. The optional create-folder action creates a new, empty `0700` directory; it never overwrites an existing folder. Account and share creation can partially succeed, so inspect the reported state before retrying. Deleting a user with the home-removal option can delete the selected home and its files.
 - **Filesystem permissions:** Samba permissions and filesystem permissions both apply. The read-only ACL view displays the folder's settings, not a complete effective-access test for every user.
 - **Exports and imports:** user exports include names, UIDs, GIDs, home paths and informational group and SMB state but no passwords; share exports include access rules and selected Samba settings, not credentials or a complete restorable Samba/NFS configuration. Treat the files as private. Only Storage Console user exports can be imported; imports are previewed, limited to 500 records and 1 MiB, and recheck for conflicts. Existing users, colliding UIDs, same-named groups and existing Samba accounts are skipped. New users get a locked password, a no-login shell and a new private primary group; no home folder, Samba account or supplementary group is created, and primary GIDs may differ. Password locks alone may not prevent every non-password authentication mechanism. Review access before enabling accounts. Samba's account database must be readable to check for existing Samba accounts. A failed import can leave a partially created account or group and should be inspected before retrying.
@@ -80,6 +82,29 @@ scripts/deploy.sh --uninstall nas1
 - **Guest access** also needs `map to guest = bad user` in Samba's `[global]` section.
 
 ## Optional Proxmox host health feed
+
+The optional five-bay Minisforum chassis illustration uses `/etc/storage-console/chassis.yaml`
+on the server running Cockpit. YAML support requires `python3-yaml`; existing `chassis.json` files
+still work when there is no YAML file. The shared front-view drawing supports `N5`, `N5 Pro`,
+`N5 Air` and `N5 Max`. For example:
+
+```yaml
+model: N5 Pro
+image: minisforum-n5-front
+bays:
+  1:
+    sata_port: 5
+    wwn: wwn-0x0123456789abcdef
+  5:
+    sata_port: 1
+    wwn: null
+```
+
+Number bays left to right facing the NAS, and use the verified controller port and whole-disk WWN
+(without `-partN`) for each drive. A null WWN marks a bay as expected empty; it is not a hardware
+presence check. Missing mappings, replaced disks with different IDs, and stale reports stay gray.
+The illustration is based on the [N5 Pro front
+view](https://www.servethehome.com/minisforum-n5-pro-review-an-awesome-nas-platform/).
 
 The web plugin runs inside the NAS container and does not directly manage host pools or disks. `host/storage-console-health` and the accompanying systemd service and timer are an optional **host-side**, read-only collector. The normal plugin installer does not install them or alter Proxmox mounts.
 

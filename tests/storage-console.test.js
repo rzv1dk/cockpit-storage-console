@@ -47,6 +47,10 @@ const cockpit = {
             const min = [...files[argv.at(-1)].matchAll(/server min protocol = (\w+)/g)].at(-1)?.[1] || "SMB2_02";
             return Promise.resolve({ SMB3_11: "SMB3", SMB2_10: "SMB2" }[min] || min);
         }
+        if (argv[0] === "testparm" && argv[2] === "--parameter-name=server signing")
+            return Promise.resolve(files[argv.at(-1)].includes("server signing = mandatory") ? "required" : "default");
+        if (argv[0] === "testparm" && argv[2] === "--parameter-name=server smb encrypt")
+            return Promise.resolve("default");
         if (argv[0] === "systemctl" && argv[1] === "show") {
             const unit = argv[argv.length - 1];
             const missing = unit === "nfs-server.service" || unit === "wsdd.service";
@@ -103,6 +107,14 @@ const change = { fullname: "Test", groups: [], shell: current.shell, homePath: "
 const user = { name: "testuser", password: "test", shell: "/usr/sbin/nologin", groups: [], smb: true, home: true, uid: "1234" };
 
 (async () => {
+    assert.strictEqual((await NAS.loadDataMounts()).length, 0);
+    const mountConfig = "/etc/storage-console/data-mounts.conf";
+    files[mountConfig] = "/mnt/portable | ext4\n/mnt/archive\n";
+    const mounts = await NAS.loadDataMounts();
+    assert(!mounts[0].mounted && mounts[0].actual === "zfs");
+    assert(mounts[1].mounted);
+    await assert.rejects(NAS.saveDataMounts("/mnt/../srv"), /absolute mount path/);
+    delete files[mountConfig];
     assert.deepStrictEqual(names('sortedUsers(users,{key:"uid",direction:"asc"})'), ["alice", "bob", "zoe"]);
     assert.deepStrictEqual(names('sortedUsers(users,{key:"gid",direction:"desc"})'), ["alice", "zoe", "bob"]);
     assert.deepStrictEqual(names('sortedShares(shares,{key:"size",direction:"asc"},sizes)'), ["Archive", "Zebra", "Media"]);
@@ -196,6 +208,22 @@ const user = { name: "testuser", password: "test", shell: "/usr/sbin/nologin", g
     await NAS.saveSmbProtocol("");
     assert.strictEqual((await NAS.loadSmbProtocol()).min, "SMB2_02");
     assert.match(files["/etc/samba/smb.conf"], /interfaces = eth0/);
+
+    await NAS.saveSmbSigning("mandatory");
+    assert.strictEqual((await NAS.loadSmbProtocol()).signing, "required");
+    assert.match(files["/etc/samba/smb.conf"], /interfaces = eth0/);
+    await NAS.saveSmbProtocol("SMB3_00");
+    assert.match(files["/etc/samba/smb.conf"], /server signing = mandatory/);
+    await NAS.saveSmbSigning("");
+    assert.strictEqual((await NAS.loadSmbProtocol()).min, "SMB3_00");
+    const share = { name: "Example", path: "/mnt/example", everyone: "ro", perms: {}, params: {} };
+    calls = [];
+    await NAS.saveShare({ ...share, smbEncryption: "required", smbAccessEnum: "yes" }, false);
+    assert(calls.some(c => c.join("|") === "net|conf|setparm|Example|server smb encrypt|required"));
+    assert(calls.some(c => c.join("|") === "net|conf|setparm|Example|access based share enum|yes"));
+    calls = [];
+    await NAS.saveShare({ ...share, params: { "server smb encrypt": "desired" }, smbEncryption: "desired" }, false);
+    assert(!calls.some(c => c[4] === "server smb encrypt"));
 
     calls = [];
     await NAS.saveBinding("nfs", "restricted", "10.1.4.13");
