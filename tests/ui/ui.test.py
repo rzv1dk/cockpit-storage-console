@@ -1,0 +1,125 @@
+#!/usr/bin/python3
+"""Browser test: every Storage Console page is opened in headless Chrome with the
+real nas.js and app.js against a small simulated server (canned command output and
+files only; nothing on this machine is read or changed). Any script error fails the
+test. The chassis illustration must be absent without a chassis file and drawn with
+one. Needs: pip install playwright, and Google Chrome (preinstalled on GitHub's
+Ubuntu runners)."""
+import datetime
+import functools
+import http.server
+import json
+import tempfile
+import threading
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+repo = Path(__file__).resolve().parents[2]
+WWN = ["wwn-0x5000c500a1b2c301", "wwn-0x5000c500a1b2c302"]
+HEALTH = {
+    "version": 1, "host": "pve", "collected_at": "COLLECTED",
+    "pools": [{
+        "name": "tank", "state": "ONLINE", "error_count": "0",
+        "space": {"size": 8e12, "allocated": 3e12, "free": 5e12, "capacity": 37},
+        "scan": {"function": "scrub", "state": "finished", "end_time": "2026-12-08 03:00", "errors": "0"},
+        "disks": [{"name": w, "path": f"/dev/disk/by-id/{w}", "state": "ONLINE", "read_errors": 0,
+                   "write_errors": 0, "checksum_errors": 0, "smart": {"state": "PASSED"}} for w in WWN],
+    }],
+}
+FILES = {
+    "/etc/samba/smb.conf": "[global]\ninclude = registry\n",
+    "/etc/default/useradd": "SHELL=/bin/sh\nHOME=/home\n",
+    "/etc/storage-console/data-mounts.conf": "/srv/data1\n/srv/data2 | zfs\n",
+    "/etc/storage-console/health-feed.conf": "/srv/host-report/health.json\n",
+    "/srv/host-report/health.json": json.dumps(HEALTH),
+    "/etc/exports": "/srv/data2/Media 192.0.2.0/24(ro,sync,no_subtree_check)\n",
+}
+CHASSIS = ("image: minisforum-n5-front\nmodel: N5 Pro\nbays:\n"
+           f"  1: {{sata_port: 1, wwn: {WWN[0]}}}\n  2: {{sata_port: 2, wwn: {WWN[1]}}}\n  3: {{sata_port: 3, wwn: null}}\n")
+SERVER = r"""
+window.stubSpawn = argv => {
+    const [cmd, a1, a2] = argv;
+    if (cmd === "getent" && a1 === "passwd" && argv.length === 2) return [
+        "root:x:0:0:root:/root:/bin/bash",
+        "alice:x:1001:1001:Alice Example:/srv/data1/alice:/usr/sbin/nologin",
+        "bob:x:1002:1002:Bob Example:/home/bob:/bin/bash"].join("\n") + "\n";
+    if (cmd === "getent" && a1 === "group" && argv.length === 2) return [
+        "root:x:0:", "sudo:x:27:bob", "alice:x:1001:", "bob:x:1002:", "family:x:2000:alice,bob"].join("\n") + "\n";
+    if (cmd === "getent") return { fail: "not found", status: 2 };
+    if (cmd === "net" && a1 === "conf" && a2 === "list")
+        return "[global]\n[Media]\n\tpath = /srv/data2/Media\n\tread only = no\n\tvalid users = @family\n";
+    if (cmd === "pdbedit") return "alice:1001:Alice Example\n";
+    if (cmd === "systemctl" && a1 === "show") return "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n";
+    if (cmd === "systemd-detect-virt") return "lxc\n";
+    if (cmd === "findmnt") return "zfs\n";
+    if (cmd === "realpath") return argv.at(-1) + "\n";
+    if (cmd === "ls" && a2 === "/sys/class/net") return "lo\neth0\n";
+    if (cmd === "ip" && a1 === "-j") return JSON.stringify([{ ifname: "lo" },
+        { ifname: "eth0", addr_info: [{ family: "inet", local: "192.0.2.13", prefixlen: 24 }] }]);
+    if (cmd === "testparm") return "";
+    if (cmd === "python3" && argv.includes("-c")) return JSON.stringify(window.stubChassis || null);
+    if (cmd === "test" && a1 === "-x") return { fail: "missing", status: 1 };
+    if (cmd === "command" || cmd === "sh") return "";
+    if (cmd === "curl") return '{"tag_name":"v0.2.23","published_at":"2026-12-01T00:00:00Z"}';
+    return "";
+};
+"""
+PAGES = {"overview": "Overview", "users": "Users", "groups": "User Groups", "shares": "Shared Folders",
+         "smb": "Win/Mac (SMB)", "nfs": "NFS", "services": "Service Status", "health": "Storage Health",
+         "settings": "Settings"}
+
+
+def run(page, base, chassis):
+    files = dict(FILES)
+    if chassis:
+        files["/etc/storage-console/chassis.yaml"] = CHASSIS
+    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    files["/srv/host-report/health.json"] = files["/srv/host-report/health.json"].replace("COLLECTED", stamp)
+    parsed = {"image": "minisforum-n5-front", "model": "N5 Pro",
+              "bays": {"1": {"sata_port": 1, "wwn": WWN[0]}, "2": {"sata_port": 2, "wwn": WWN[1]},
+                       "3": {"sata_port": 3, "wwn": None}}}
+    setup = (f"window.stubFiles = {json.dumps(files)};\nwindow.stubChassis = {json.dumps(parsed)};\n" + SERVER)
+    page.add_init_script(setup)
+    for n, (name, heading) in enumerate(PAGES.items()):
+        page.goto(f"{base}?load={chassis}{n}#/{name}")
+        page.wait_for_selector(f"h1:has-text('{heading}')", timeout=10000)
+        page.wait_for_function("!document.querySelector('.loading')", timeout=10000)
+        if name == "health":
+            page.wait_for_selector("text=tank", timeout=10000)
+            drawn = page.locator(".n5-chassis").count()
+            assert drawn == (1 if chassis else 0), f"chassis panel count {drawn} with chassis={chassis}"
+        if name == "users":
+            page.wait_for_selector("text=alice", timeout=10000)
+        if name == "shares":
+            page.wait_for_selector("text=Media", timeout=10000)
+        bad = page.locator(".banner.bad").all_inner_texts()
+        assert not bad, f"{name}: error banner {bad}"
+
+
+with tempfile.TemporaryDirectory() as folder:
+    web = Path(folder)
+    (web / "base1").mkdir()
+    (web / "base1/cockpit.js").write_text((repo / "tests/ui/cockpit-stub.js").read_text())
+    (web / "storage-console").symlink_to(repo / "src")
+    (web / "favicon.ico").write_bytes(b"")  # the browser asks for one; Cockpit normally supplies it
+
+    class Quiet(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(web)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}/storage-console/index.html"
+    with sync_playwright() as p:
+        browser = p.chromium.launch(channel="chrome", args=["--no-sandbox"])
+        errors = []
+        for chassis in (False, True):
+            page = browser.new_page(viewport={"width": 1280, "height": 900})
+            page.on("pageerror", lambda e: errors.append(f"{e}"))
+            page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+            run(page, base, chassis)
+            page.close()
+        browser.close()
+    server.shutdown()
+    assert not errors, "\n".join(errors)
+print("All nine pages rendered without script errors; the chassis illustration is hidden without a chassis file and drawn with one.")

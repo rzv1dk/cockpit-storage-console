@@ -18,7 +18,7 @@ Storage Console is a [Cockpit](https://cockpit-project.org/) page for running a 
 
 Privileged actions run through Cockpit's administrative access. Commands use argument arrays, and the few shell snippets are fixed scripts with arguments passed separately. Names and paths are checked before use.
 
-> **Testing status for the current development build:** simulated tests cover sorting, imports, service actions, network-binding validation/config generation and detected-interface targets. The interface has not yet been tested in a real browser, no binding has been applied to a live service, and no real account has been created or imported for this build.
+> **Testing status for the current development build:** simulated tests cover sorting, imports, service actions, network-binding validation/config generation and detected-interface targets. Every page is also opened in headless Chrome against a simulated server, with and without a chassis file. No binding has been applied to a live service, and no real account has been created or imported for this build.
 
 ## Requirements
 
@@ -84,8 +84,8 @@ scripts/deploy.sh --uninstall nas1
 
 ## Optional Proxmox host health feed
 
-The optional five-bay Minisforum chassis illustration uses `/etc/storage-console/chassis.yaml`
-on the server running Cockpit. YAML support requires `python3-yaml`; existing `chassis.json` files
+The optional five-bay Minisforum chassis illustration is shown only when `/etc/storage-console/chassis.yaml`
+(or `chassis.json`) exists on the server running Cockpit. Without one, Storage Health shows the pools and disks only. YAML support requires `python3-yaml`; existing `chassis.json` files
 still work when there is no YAML file. The shared front-view drawing supports `N5`, `N5 Pro`,
 `N5 Air` and `N5 Max`. For example:
 
@@ -148,6 +148,8 @@ To work on it live, link the folder into your Cockpit user directory and reload 
 ln -s "$PWD/src" ~/.local/share/cockpit/storage-console
 ```
 
+Tests: `node tests/storage-console.test.js`, `node tests/storage-transfer.test.js`, and the browser test `python3 tests/ui/ui.test.py` (needs `pip install playwright` and Google Chrome).
+
 ## Releases
 
 Pushing a tag such as `v1.0.0` runs `.github/workflows/release.yml`. It checks syntax, builds `cockpit-storage-console_<version>_all.deb`, a tarball and an `install.sh` pinned to that tag, and publishes them in a GitHub release with `SHA256SUMS`. The install command above always fetches the newest release's `install.sh`. Pull requests run the same checks and build.
@@ -155,6 +157,16 @@ Pushing a tag such as `v1.0.0` runs `.github/workflows/release.yml`. It checks s
 ```sh
 git tag v1.0.0 && git push origin v1.0.0
 ```
+
+## Verifying a release
+
+Every release file published from now on is signed by GitHub Actions with a build provenance attestation, which records the repository, workflow and commit that built it. Unlike `SHA256SUMS`, the signature is not stored in this repository, so it also shows the file came from this repository's own release workflow. With the [GitHub CLI](https://cli.github.com/):
+
+```sh
+gh attestation verify cockpit-storage-console_<version>_all.deb --repo rzv1dk/cockpit-storage-console
+```
+
+Releases published before this change carry only their checksums.
 
 ## License
 
