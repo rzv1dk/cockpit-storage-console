@@ -127,7 +127,7 @@ sudo systemctl enable --now storage-console-health.timer
 
 Inspect `pct config <CTID>` and create the container mount directory before configuring the read-only bind mount in an unused `mpN` slot. Do not blindly reuse the slot from another installation. The collector output is readable to users who can access the bind mount.
 
-The current NAS-specific mount checks and folder shortcuts refer to `/mnt/local-zfs1/Data1` and `/mnt/local-zfs2/Data1`; installations using different paths should adapt those checks. Raw ZFS pool capacity differs from dataset-usable space.
+Raw ZFS pool capacity differs from dataset-usable space.
 
 ## Development
 

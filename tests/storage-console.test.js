@@ -26,12 +26,12 @@ const cockpit = {
     },
     spawn(argv, opts) {
         calls.push(Array.from(argv));
-        if (argv[0] === "ls" && argv[2] === "/sys/class/net") return Promise.resolve("lo\neth0\ntailscale0\n");
+        if (argv[0] === "ls" && argv[2] === "/sys/class/net") return Promise.resolve("lo\neth0\nwg0\n");
         if (argv[0] === "ip" && argv[1] === "-j" && argv[2] === "address")
             return Promise.resolve(JSON.stringify([
                 { ifname: "lo" },
-                { ifname: "eth0", link_index: 10, addr_info: [{ family: "inet", local: "10.1.4.13", prefixlen: 26 }, { family: "inet6", local: "fe80::1", scope: "link" }] },
-                { ifname: "tailscale0", addr_info: [{ family: "inet", local: "100.81.46.83", prefixlen: 32 }] },
+                { ifname: "eth0", link_index: 10, addr_info: [{ family: "inet", local: "192.0.2.13", prefixlen: 26 }, { family: "inet6", local: "fe80::1", scope: "link" }] },
+                { ifname: "wg0", addr_info: [{ family: "inet", local: "198.51.100.83", prefixlen: 32 }] },
             ]));
         if (argv[0] === "mktemp") return Promise.resolve("/run/storage-console-binding.test\n");
         if (argv[0] === "systemctl" && argv[1] === "restart" && argv[2] === failRestart) {
@@ -60,13 +60,13 @@ const cockpit = {
             if (argv[2] === "testuser") return Promise.resolve(`testuser:x:1234:1234:Test:${liveHome}:/usr/sbin/nologin\n`);
             return uidTaken ? Promise.resolve("used") : rejected(2);
         }
-        if (argv[0] === "test" && argv[1] === "-d" && argv[2] === "/mnt/local-zfs1/Data1/testuser")
+        if (argv[0] === "test" && argv[1] === "-d" && argv[2] === "/srv/data1/testuser")
             return targetExists ? Promise.resolve("") : rejected(1);
         if (argv[0] === "findmnt") return Promise.resolve("zfs\n");
         if (argv[0] === "realpath") return Promise.resolve(argv[argv.length - 1] + "\n");
         if (argv[0] === "sh" && argv[3] === "home-check") return rejected(1);
         if (argv[0] === "net" && argv[1] === "conf" && argv[2] === "list")
-            return Promise.resolve("[global]\n[Media]\npath = /mnt/local-zfs2/Data1/Media\n");
+            return Promise.resolve("[global]\n[Media]\npath = /srv/data2/Media\n");
         if (argv[0] === "curl") return Promise.resolve('{"tag_name":"v0.1.0","published_at":"2026-11-24T00:00:00Z"}');
         const p = Promise.resolve("");
         p.input = () => {};
@@ -103,7 +103,7 @@ ctx.shares = [
 ];
 ctx.sizes = { "/a": { state: "ok", bytes: 10000 }, "/z": { state: "ok", bytes: 200 }, "/m": { state: "pending" } };
 const current = { home: "/home/testuser", shell: "/usr/sbin/nologin", groups: [], primaryGroup: "testuser" };
-const change = { fullname: "Test", groups: [], shell: current.shell, homePath: "/mnt/local-zfs1/Data1/testuser", createHome: false };
+const change = { fullname: "Test", groups: [], shell: current.shell, homePath: "/srv/data1/testuser", createHome: false };
 const user = { name: "testuser", password: "test", shell: "/usr/sbin/nologin", groups: [], smb: true, home: true, uid: "1234" };
 
 (async () => {
@@ -136,10 +136,10 @@ const user = { name: "testuser", password: "test", shell: "/usr/sbin/nologin", g
     const add = calls.find(c => c[0] === "useradd");
     assert(add.includes("--uid") && add.includes("1234") && add.includes("--home-dir") && add.includes("/home/testuser"));
     calls = [];
-    await NAS.createUser({ ...user, homeMode: "existing", existingShare: "Media", homePath: "/mnt/local-zfs2/Data1/Media/testuser" });
+    await NAS.createUser({ ...user, homeMode: "existing", existingShare: "Media", homePath: "/srv/data2/Media/testuser" });
     assert(!calls.some(c => c[0] === "net" && c[1] === "conf" && ["addshare", "setparm", "delparm"].includes(c[2])));
     calls = [];
-    await NAS.createUser({ ...user, homeMode: "private", homePath: "/mnt/local-zfs1/Data1/testuser" });
+    await NAS.createUser({ ...user, homeMode: "private", homePath: "/srv/data1/testuser" });
     assert(calls.find(c => c[0] === "useradd").includes("--no-create-home"));
     assert(calls.some(c => c[0] === "python3"));
     assert(calls.some(c => c[0] === "net" && c[2] === "setparm" && c[4] === "valid users" && c[5] === "testuser"));
@@ -164,17 +164,17 @@ const user = { name: "testuser", password: "test", shell: "/usr/sbin/nologin", g
     assert.deepStrictEqual(calls.at(-1), ["systemctl", "disable", "smbd.service"]);
 
     // Network bindings are generated in memory only; no live service is changed.
-    assert.deepStrictEqual(Array.from(await NAS.validateBindingEntries("samba", "eth0 10.1.4.13 10.1.4.0/26"), e => e.kind),
+    assert.deepStrictEqual(Array.from(await NAS.validateBindingEntries("samba", "eth0 192.0.2.13 192.0.2.0/26"), e => e.kind),
         ["interface", "ip", "cidr"]);
     await assert.rejects(NAS.validateBindingEntries("samba", "bad$name"), /not a valid/);
-    await assert.rejects(NAS.validateBindingEntries("nfs", "eth0 10.1.4.13"), /at most 1/);
+    await assert.rejects(NAS.validateBindingEntries("nfs", "eth0 192.0.2.13"), /at most 1/);
     const rows = await NAS.loadBindings();
     assert.deepStrictEqual(Array.from(rows, r => r.key), ["samba", "nfs", "avahi", "wsdd"]);
     assert.strictEqual(rows.find(r => r.key === "nfs").supported, true);
     const targets = await NAS.loadBindingTargets();
-    assert.deepStrictEqual(Array.from(targets, t => t.name), ["eth0", "tailscale0"]);
-    assert.strictEqual(targets[0].addresses[0], "10.1.4.13");
-    assert.strictEqual(targets[0].subnets[0], "10.1.4.0/26");
+    assert.deepStrictEqual(Array.from(targets, t => t.name), ["eth0", "wg0"]);
+    assert.strictEqual(targets[0].addresses[0], "192.0.2.13");
+    assert.strictEqual(targets[0].subnets[0], "192.0.2.0/26");
     assert(rows.every(r => Array.isArray(r.targets)));
 
     calls = []; smbInterfaces = "eth0"; smbBind = "yes";
@@ -226,8 +226,8 @@ const user = { name: "testuser", password: "test", shell: "/usr/sbin/nologin", g
     assert(!calls.some(c => c[4] === "server smb encrypt"));
 
     calls = [];
-    await NAS.saveBinding("nfs", "restricted", "10.1.4.13");
-    assert.match(files["/etc/ganesha/ganesha.conf"], /Bind_addr = 10\.1\.4\.13;/);
+    await NAS.saveBinding("nfs", "restricted", "192.0.2.13");
+    assert.match(files["/etc/ganesha/ganesha.conf"], /Bind_addr = 192\.0\.2\.13;/);
     assert(calls.some(c => c[0] === "systemctl" && c[1] === "restart" && c[2] === "nfs-ganesha.service"));
 
     calls = [];
@@ -250,7 +250,7 @@ const user = { name: "testuser", password: "test", shell: "/usr/sbin/nologin", g
     const fieldset = nodes(editor).find(n => n.tag === "fieldset");
     assert(!toggle.checked);
     assert.strictEqual(fieldset.disabled, true);
-    assert(JSON.stringify(editor).includes("eth0 (10.1.4.13)"));
+    assert(JSON.stringify(editor).includes("eth0 (192.0.2.13)"));
     assert(JSON.stringify(editor).includes("0.0.0.0/0"));
     await ctx.modal.onSave();
     toggle.events.change({ target: { checked: true } });
@@ -261,9 +261,9 @@ const user = { name: "testuser", password: "test", shell: "/usr/sbin/nologin", g
     assert.strictEqual(choices[0].checked, false);
     assert.strictEqual(choices[1].checked, true);
     assert(!nodes(editor).some(n => n.tag === "textarea" || n.tag === "details"));
-    ctx.binding = { ...ctx.binding, mode: "restricted", entries: ["10.1.4.99"], source: "Storage Console" };
+    ctx.binding = { ...ctx.binding, mode: "restricted", entries: ["192.0.2.99"], source: "Storage Console" };
     vm.runInContext("bindingModal(binding)", ctx);
-    const existing = nodes(ctx.modal.render()).find(n => n.tag === "input" && n.value === "10.1.4.99");
+    const existing = nodes(ctx.modal.render()).find(n => n.tag === "input" && n.value === "192.0.2.99");
     assert(existing.checked);
     await ctx.modal.onSave();
 

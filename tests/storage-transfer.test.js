@@ -29,7 +29,7 @@ vm.runInContext(fs.readFileSync(path.join(root,"src/nas.js"),"utf8")+"\n"+fs.rea
 const NAS=vm.runInContext("NAS",ctx);
 const users=[
     {name:"existing",uid:1001,gid:1001,fullname:"Existing",home:"/home/existing",shell:"/bin/bash",groups:["sudo"],smb:"enabled",password:"NEVER_EXPORT"},
-    {name:"newuser",uid:1002,gid:1002,fullname:"New User",home:"/mnt/local-zfs1/Data1/newuser",shell:"/bin/bash",groups:["sudo"],smb:"enabled",password:"NEVER_EXPORT"},
+    {name:"newuser",uid:1002,gid:1002,fullname:"New User",home:"/srv/data1/newuser",shell:"/bin/bash",groups:["sudo"],smb:"enabled",password:"NEVER_EXPORT"},
     {name:"orphan",uid:1012,gid:1012,fullname:"Orphan",home:"/home/orphan",shell:"/bin/bash"},
     {name:"collision",uid:1001,fullname:"Collision",home:"/home/collision",shell:"/bin/bash"},
     {name:"newuser",uid:1003,fullname:"Duplicate",home:"/home/duplicate",shell:"/bin/bash"},
