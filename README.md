@@ -65,10 +65,10 @@ curl -fsSL https://github.com/rzv1dk/cockpit-storage-console/releases/latest/dow
 `scripts/deploy.sh` installs or updates the plugin over SSH (each host needs SSH access and sudo):
 
 ```sh
-scripts/deploy.sh nas1 admin@nas2              # latest main from GitHub
-scripts/deploy.sh --ref v1.0.0 nas1 nas2       # a release
-scripts/deploy.sh --local nas1                 # this working tree, including unpushed changes
-scripts/deploy.sh --uninstall nas1
+scripts/deploy.sh server1 admin@server2        # latest main from GitHub
+scripts/deploy.sh --ref v1.0.0 server1 server2 # a release
+scripts/deploy.sh --local server1              # this working tree, including unpushed changes
+scripts/deploy.sh --uninstall server1
 ```
 
 ## Setup notes
