@@ -28,6 +28,8 @@ Privileged actions run through Cockpit's administrative access. Commands use arg
 
 ## Install
 
+To install or update all four plugins at once (Media Manager, Storage Console, Cloud Sync and System), see [Install or update everything](https://github.com/rzv1dk/cockpit-system#install-or-update-everything). To install only this one:
+
 ```sh
 curl -fsSL https://github.com/rzv1dk/cockpit-storage-console/releases/latest/download/install.sh | sh
 ```
