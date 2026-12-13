@@ -1,7 +1,7 @@
 /* Storage Console – UI. Plain DOM; user data only ever goes into text nodes. */
 "use strict";
 
-const STORAGE_CONSOLE_VERSION = "0.3.0";
+const STORAGE_CONSOLE_VERSION = "0.3.1";
 
 /* ---------------- tiny DOM helpers ---------------- */
 
@@ -145,7 +145,6 @@ function confirmModal(title, message, label, action, extra) {
 const S = {
     page: "overview", self: null, admin: null,
     ids: null, shares: null, nfs: null, services: null, bindings: null, health: null, mounts: null, deps: null, err: {},
-    release: null, releaseError: "", releaseBusy: false,
     updateSchedule: null,
     smbProtocol: null,
     chassis: null,
@@ -316,51 +315,34 @@ const groupLabel = g => g === "sudo" ? "administrators" : g;
 
 const PAGES = {};
 
-async function checkStorageRelease() {
-    S.releaseBusy = true; S.releaseError = ""; render();
-    try { S.release = await NAS.latestGithubRelease() }
-    catch (e) { S.release = null; S.releaseError = e.message }
-    finally { S.releaseBusy = false; render() }
-}
-const UPDATE_WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-function editUpdateSchedule(schedule) {
-    const form = { ...schedule, day: String(schedule.day), weekday: String(schedule.weekday) };
-    openModal({
-        title: "Storage Console automatic updates", saveLabel: "Save schedule",
-        render: draw => h("div", { class: "form" },
-            field("Enable", checkIn(form, "enabled", "Check GitHub and install newer releases", draw)),
-            form.enabled ? [
-                field("Frequency", selectIn(form, "frequency", [["daily", "Daily"], ["weekly", "Weekly"], ["monthly", "Monthly"]], draw)),
-                form.frequency === "weekly" ? field("Weekday", selectIn(form, "weekday", UPDATE_WEEKDAYS.map((name, i) => [String(i), name]))) : null,
-                form.frequency === "monthly" ? field("Day of month", selectIn(form, "day", Array.from({ length: 31 }, (_, i) => [String(i + 1), String(i + 1)])),
-                    helpText("Months without the selected date are skipped.")) : null,
-                field("Server local time", textIn(form, "time", { type: "time", required: true })),
-                helpText("Installs the published UI for your account after verifying SHA256SUMS over HTTPS. The previous UI is backed up. Checksums are not independent signatures."),
-            ] : null),
-        onSave: async () => {
-            await NAS.saveUpdateSchedule(S.self, { ...form, day: Number(form.day), weekday: Number(form.weekday) });
+/* Updates are installed from Settings' Plugins page, the one place for every plugin. A schedule
+   set up with the earlier updater keeps running until it's turned off here. */
+function turnOffOldSchedule(schedule) {
+    confirmModal("Turn off automatic updates",
+        "Stop the earlier automatic updater? Storage Console is then updated only from Settings' Plugins page, together with the other plugins.",
+        "Turn off", async () => {
+            await NAS.saveUpdateSchedule(schedule.user || S.self, { ...schedule, enabled: false });
             await load("updateSchedule");
-            toast("Storage Console update schedule saved.");
-        },
-    });
+            toast("Automatic updates turned off.");
+        });
 }
-function updateSchedulePanel() {
+function updatesPanel() {
     const schedule = S.updateSchedule?.schedule;
-    const last = S.updateSchedule?.last;
-    const summary = schedule?.enabled ? [
-        schedule.frequency === "weekly" ? `Weekly on ${UPDATE_WEEKDAYS[schedule.weekday]}`
-            : schedule.frequency === "monthly" ? `Monthly on day ${schedule.day}` : "Daily",
-        ` at ${schedule.time} (server time), for ${schedule.user}.`,
-    ] : "Disabled.";
     return h("div", { class: "panel" },
-        h("div", { class: "panel-title" }, icon("refresh"), "Automatic GitHub updates"),
-        h("div", { class: "panel-body" }, errBanner("updateSchedule"),
-            schedule ? h("p", {}, summary) : S.updateSchedule?.available === false ? helpText("The optional updater helper is not installed.") : null,
-            last ? h("p", {}, `Last run: ${new Date(last.at).toLocaleString()} · ${last.status}${last.latest ? ` (${last.latest})` : ""}`,
-                last.error ? h("div", { class: "err" }, last.error) : null) : null,
-            h("div", { class: "row" },
-                schedule ? btn("Configure schedule", () => editUpdateSchedule(schedule), { disabled: S.admin !== true || !S.self || S.self === "root" }) : null,
-                btn("Refresh status", () => load("updateSchedule")))));
+        h("div", { class: "panel-title" }, icon("refresh"), "Version and updates"),
+        h("div", { class: "panel-body" },
+            h("p", {}, `Storage Console ${STORAGE_CONSOLE_VERSION}`),
+            h("p", {}, "Install, update and remove Storage Console in ",
+                h("a", { href: "#", onclick: e => { e.preventDefault(); cockpit.jump("/cockpit-settings/plugins") } }, "Settings → Plugins"),
+                ", together with the other plugins. It checks GitHub for newer versions each time it opens."),
+            schedule?.enabled ? h("div", { class: "banner warn" }, icon("warn"), h("div", { class: "txt" },
+                h("b", {}, "The earlier automatic updater is still on. "),
+                `It installs new releases ${schedule.frequency === "weekly" ? `weekly on ${["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][schedule.weekday]}`
+                    : schedule.frequency === "monthly" ? `monthly on day ${schedule.day}` : "daily"} at ${schedule.time}. `,
+                "Turn it off so updates come only from Settings.",
+                h("div", { class: "row mt" }, btn("Turn off", () => turnOffOldSchedule(schedule),
+                    { kind: "primary", disabled: S.admin !== true })))) : null,
+            h("a", { href: "https://github.com/rzv1dk/cockpit-storage-console/releases", target: "_blank", rel: "noopener noreferrer" }, "Release notes on GitHub ↗")));
 }
 function installDependency(dep) {
     openModal({
@@ -377,25 +359,10 @@ function installDependency(dep) {
     });
 }
 PAGES.settings = () => {
-    const cmp = S.release ? NAS.compareRelease(STORAGE_CONSOLE_VERSION, S.release.tag) : null;
-    let releaseStatus = "Not checked yet.";
-    if (S.releaseError) releaseStatus = `Check failed: ${S.releaseError}`;
-    else if (S.release) releaseStatus = cmp === null ? `Latest release: ${S.release.tag}; versions could not be compared.`
-        : cmp < 0 ? `Newer release available: ${S.release.tag}.`
-        : cmp > 0 ? `Latest published release: ${S.release.tag}. The installed version number is newer.`
-        : `Installed version matches the latest published release: ${S.release.tag}.`;
     return [
-        pageHead("Settings", "Check versions and manage NAS-container dependencies."),
+        pageHead("Settings", "Storage Console's version, data mounts and NAS-container dependencies."),
         adminBanner(),
-        h("div", { class: "panel" },
-            h("div", { class: "panel-title" }, icon("info"), "Storage Console version"),
-            h("div", { class: "panel-body" },
-                h("p", {}, `Installed: ${STORAGE_CONSOLE_VERSION}`),
-                h("p", {}, releaseStatus),
-                btn(S.releaseBusy ? "Checking…" : "Check GitHub releases", checkStorageRelease, { ic: "refresh", disabled: S.releaseBusy }),
-                h("p", { class: "help" }, "Checks the latest published GitHub release. Checking does not install or replace this build."),
-                h("a", { href: "https://github.com/rzv1dk/cockpit-storage-console/releases", target: "_blank", rel: "noopener noreferrer" }, "View GitHub releases"))),
-        updateSchedulePanel(),
+        updatesPanel(),
         dataMountsPanel(),
         h("div", { class: "panel" },
             h("div", { class: "panel-title" }, icon("download"), "NAS-container dependencies",
