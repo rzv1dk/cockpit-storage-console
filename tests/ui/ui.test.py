@@ -5,6 +5,7 @@ files only; nothing on this machine is read or changed). Any script error fails 
 test. The chassis illustration must be absent without a chassis file and drawn with
 one. Needs: pip install playwright, and Google Chrome (preinstalled on GitHub's
 Ubuntu runners)."""
+import os
 import datetime
 import functools
 import http.server
@@ -14,6 +15,27 @@ import threading
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
+
+PREFIX = "storage"
+
+def shots(page, name, ready="h1"):
+    """With UI_SHOTS set to a folder: screenshots at two widths, light and dark, for reviewing layout."""
+    folder = os.environ.get("UI_SHOTS")
+    if not folder:
+        return
+    for scheme in ("light", "dark"):
+        page.emulate_media(color_scheme=scheme)
+        page.reload()
+        page.wait_for_selector(ready, timeout=10000)
+        page.wait_for_timeout(600)
+        for width in (1280, 1700):
+            page.set_viewport_size({"width": width, "height": 900})
+            tall = page.evaluate("Math.max(900, ...[...document.querySelectorAll('*')].map(e => e.scrollHeight))")
+            page.set_viewport_size({"width": width, "height": min(int(tall) + 40, 6000)})
+            page.wait_for_timeout(200)
+            page.screenshot(path=f"{folder}/{PREFIX}-{name}-{scheme}-{width}.png", full_page=True)
+    page.emulate_media(color_scheme="light")
+    page.set_viewport_size({"width": 1280, "height": 900})
 
 repo = Path(__file__).resolve().parents[2]
 WWN = ["wwn-0x5000c500a1b2c301", "wwn-0x5000c500a1b2c302"]
@@ -85,6 +107,7 @@ def run(page, base, chassis):
         page.goto(f"{base}?load={chassis}{n}#/{name}")
         page.wait_for_selector(f"h1:has-text('{heading}')", timeout=10000)
         page.wait_for_function("!document.querySelector('.loading')", timeout=10000)
+        shots(page, f"{name}-{int(bool(chassis))}")
         if name == "health":
             page.wait_for_selector("text=tank", timeout=10000)
             drawn = page.locator(".n5-chassis").count()

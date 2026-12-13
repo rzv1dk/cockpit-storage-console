@@ -1,7 +1,7 @@
 /* Storage Console – UI. Plain DOM; user data only ever goes into text nodes. */
 "use strict";
 
-const STORAGE_CONSOLE_VERSION = "0.3.1";
+const STORAGE_CONSOLE_VERSION = "0.3.2";
 
 /* ---------------- tiny DOM helpers ---------------- */
 
@@ -44,6 +44,8 @@ const ICONS = {
     close: '<path d="M6 6l12 12M18 6L6 18"/>',
     shield: '<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/>',
     warn: '<path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18h.01"/>',
+    gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9 7 7M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/>',
+    disk: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 13h18"/><circle cx="17" cy="16" r="1"/>',
     info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5h.01"/>',
     up: '<path d="M12 19V5M6 11l6-6 6 6"/>',
     download: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',
@@ -236,8 +238,8 @@ async function act(fn, ok, ...reload) {
 const NAV = [
     ["", [["overview", "Overview", "grid"]]],
     ["Privilege", [["users", "Users", "user"], ["groups", "User Groups", "users"], ["shares", "Shared Folders", "folder"]]],
-    ["File Services", [["smb", "Win/Mac (SMB)", "smb"], ["nfs", "NFS", "nfs"], ["services", "Service Status", "power"], ["health", "Storage Health", "folder"]]],
-    ["System", [["settings", "Settings", "info"]]],
+    ["File Services", [["smb", "Win/Mac (SMB)", "smb"], ["nfs", "NFS", "nfs"], ["services", "Service Status", "power"], ["health", "Storage Health", "disk"]]],
+    ["System", [["settings", "Settings", "gear"]]],
 ];
 
 function counts() {
@@ -602,7 +604,7 @@ PAGES.overview = () => {
             tile("smb", "smb", "c-teal", "Win/Mac (SMB)", state(smb)),
             tile("nfs", "nfs", "c-green", "NFS", `${state(nfs)} · ${n(S.nfs?.exports.length, "export", "exports")}`),
             tile("services", "power", "c-slate", "Service Status", "Start, stop and enable services"),
-            tile("health", "folder", "c-blue", "Storage Health", S.health ? `${S.health.pools.length} host pools` : "Host status unavailable")),
+            tile("health", "disk", "c-blue", "Storage Health", S.health ? `${S.health.pools.length} host pools` : "Host status unavailable")),
     ];
 };
 
