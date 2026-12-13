@@ -199,8 +199,9 @@ const NAS = (() => {
                     if (exists) fail("The private home path already exists; choose a new folder to avoid exposing existing data.");
                     const parent = path.slice(0, path.lastIndexOf("/")) || "/";
                     const resolved = (await run(["realpath", "-e", "--", parent])).trim();
-                    if (!["/home", "/mnt", "/srv"].some(base => resolved === base || resolved.startsWith(base + "/")))
-                        fail("For a private share choose an existing parent under /home, /mnt, or /srv.");
+                    const bases = await homeBases();
+                    if (!underBase(resolved, bases))
+                        fail(`For a private share choose an existing parent under ${describeBases(bases)}.`);
                     if (resolved !== parent) fail("The private home parent must not contain symlinks or redundant path components.");
                     privateParent = resolved;
                 }
@@ -256,8 +257,9 @@ const NAS = (() => {
                 if (!createHome) fail("The new home folder does not exist. Select the create option or choose an existing folder.");
                 const parent = newHome.slice(0, newHome.lastIndexOf("/")) || "/";
                 const resolved = (await run(["realpath", "-e", "--", parent])).trim();
-                if (!["/home", "/mnt", "/srv"].some(base => resolved === base || resolved.startsWith(base + "/")) || resolved !== parent)
-                    fail("Choose an existing parent under /home, /mnt, or /srv without symlinks.");
+                const bases = await homeBases();
+                if (!underBase(resolved, bases) || resolved !== parent)
+                    fail(`Choose an existing parent under ${describeBases(bases)} without symlinks.`);
                 try { await createEmptyHome(newHome, name, parent); created = true }
                 catch (e) { throw new Error(`Could not create the new home folder; the account was not changed. A folder may have been created: ${e.message}`) }
             }
@@ -1217,9 +1219,28 @@ const NAS = (() => {
         return { key, mode, entries: entries.map(e => e.value), ...result };
     }
 
+    /* Where the host's read-only health report is visible to this server. Chosen in
+       Storage Health; nothing is assumed. */
+    const HEALTH_FEED_FILE = "/etc/storage-console/health-feed.conf";
+    async function healthFeedPath() {
+        const line = ((await readFile(HEALTH_FEED_FILE, false)) || "").split("\n")
+            .map(l => l.trim()).find(l => l && !l.startsWith("#"));
+        return line || null;
+    }
+    async function saveHealthFeed(path) {
+        path = (path || "").trim();
+        if (path && (!path.startsWith("/") || /[\x00-\x1f]/.test(path) || path.split("/").some(p => p === "." || p === "..")
+                || !path.endsWith(".json")))
+            fail("Enter the absolute path of the report's .json file, or leave it empty to turn the feed off.");
+        await run(["install", "-d", "-m", "0755", "/etc/storage-console"]);
+        await writeFile(HEALTH_FEED_FILE, `# Storage Console host health report file\n${path}\n`);
+        await run(["chmod", "0644", HEALTH_FEED_FILE]);
+    }
     async function loadHostHealth() {
-        const text = await readFile("/mnt/storage-console-host/health.json");
-        if (!text) throw new Error("Host health feed is unavailable.");
+        const path = await healthFeedPath();
+        if (!path) throw new Error("No host health report file is set. Choose it with Report file.");
+        const text = await readFile(path);
+        if (!text) throw new Error(`The host health report ${path} is unavailable.`);
         const data = JSON.parse(text);
         if (data.version !== 1 || !Array.isArray(data.pools)) throw new Error("Host health feed has an unsupported format.");
         return data;
@@ -1288,6 +1309,21 @@ const NAS = (() => {
     }
 
     const configuredDataMounts = async () => parseDataMounts(await readFile(DATA_MOUNTS_FILE));
+
+    /* Home folders may be created under the system's own home base (from useradd's
+       defaults) and under the configured data mounts. No folder is built in. */
+    async function homeBases() {
+        const bases = new Set();
+        const defaults = (await readFile("/etc/default/useradd", false)) || "";
+        let home = /^\s*HOME=(\/\S*)\s*$/m.exec(defaults)?.[1];
+        if (!home) home = /^HOME=(\/\S*)$/m.exec((await tryRun(["useradd", "-D"], { admin: false })) || "")?.[1];
+        if (home && home !== "/") bases.add(home.replace(/\/+$/, ""));
+        for (const [mount] of await configuredDataMounts()) bases.add(mount);
+        return [...bases];
+    }
+    const underBase = (path, bases) => bases.some(base => path === base || path.startsWith(base + "/"));
+    const describeBases = bases => bases.length ? bases.join(", ")
+        : "a configured data mount (add one under Settings, Expected data mounts)";
     const mountType = path => tryRun(["findmnt", "-n", "-o", "FSTYPE", "--mountpoint", path], { admin: false })
         .then(out => out.trim());
 
@@ -1536,7 +1572,7 @@ const NAS = (() => {
         loadNfs, saveNfs, switchNfs, parseExports, nfsEnvironment,
         loadServices, serviceAction, installService, loadBindings, loadBindingTargets, saveBinding, validateBindingEntries,
         SMB_PROTOCOLS, loadSmbProtocol, saveSmbProtocol, saveSmbSigning,
-        listDirs, loadHostHealth, loadChassis, folderPermissions, loadDataMounts, saveDataMounts,
+        listDirs, loadHostHealth, healthFeedPath, saveHealthFeed, homeBases, loadChassis, folderPermissions, loadDataMounts, saveDataMounts,
         loadDependencies, installDependency, latestGithubRelease, compareRelease, updateScheduleStatus, saveUpdateSchedule,
         exportUsers, exportShares, validateUserImport, previewUserImport, importUsers,
     };

@@ -568,8 +568,22 @@ function chassisPanel(chassis, data, stale) {
     return panel;
 }
 
+function configureHealthFeed() {
+    NAS.healthFeedPath().then(current => {
+        const form = { path: current || "" };
+        openModal({
+            title: "Host health report file", saveLabel: "Save",
+            render: () => h("div", { class: "form" }, field("Report file", textIn(form, "path", { spellcheck: "false" }),
+                helpText("Where the host's health.json is readable on this server, for example through a read-only bind mount. Leave empty to turn the feed off."))),
+            onSave: async () => { await NAS.saveHealthFeed(form.path); await load("health"); },
+        });
+    }, e => toast(e.message, true));
+}
+
 PAGES.health = () => {
-    const head = pageHead("Storage Health", "Read-only status collected on the Proxmox host.", btn("Refresh", () => load("health", "chassis", "mounts"), { ic: "refresh" }));
+    const head = pageHead("Storage Health", "Read-only status collected on the Proxmox host.",
+        btn("Report file…", configureHealthFeed, { ic: "edit", disabled: S.admin !== true }),
+        btn("Refresh", () => load("health", "chassis", "mounts"), { ic: "refresh" }));
     const data = S.health;
     if (!data) return [head, chassisPanel(S.chassis, null, true), dataMountsPanel(), errBanner("health") || h("div", { class: "empty" }, "Optional host health is unavailable.")];
     const when = Date.parse(data.collected_at || "");
@@ -822,7 +836,7 @@ function userModal(u) {
                         toast("Enter a valid username before choosing a home parent folder.", true);
                         return;
                     }
-                    browseFolder(m.homePath || "/mnt", p => chooseHomeParent(p, redraw));
+                    browseFolder(m.homePath || mountedPaths()[0] || "/", p => chooseHomeParent(p, redraw));
                 }),
                 m.homeMode !== "existing" ? mountedPaths().map(path => btn(`Use ${path}`, () => chooseHomeParent(path, redraw))) : null),
                 helpText("The full path includes the new home folder name. Choosing a parent appends the username; you can edit the path."),
@@ -831,7 +845,7 @@ function userModal(u) {
                     : "Specify the exact Linux home path. Existing folders and permissions are not changed now. If the user is later deleted with the home-removal option, that folder and its files could be deleted.")) : null,
             !isNew ? field("Home folder path", h("div", { class: "row" },
                 textIn(m, "homePath", { placeholder: "/srv/data/username", spellcheck: "false" }),
-                btn("Browse existing…", () => browseFolder(m.homePath || "/mnt", p => { m.homePath = p; redraw() })),
+                btn("Browse existing…", () => browseFolder(m.homePath || mountedPaths()[0] || "/", p => { m.homePath = p; redraw() })),
                 mountedPaths().map(path => btn(`Use ${path}`, () => chooseHomeParent(path, redraw)))),
                 helpText("Changing the account path does not move files, modify an existing folder's ownership or permissions, or change SMB shares."),
                 checkIn(m, "createHomeIfMissing", "Create a new empty private folder if the path does not exist"),

@@ -13,6 +13,7 @@ const files = {
     "/etc/ganesha/ganesha.conf": "NFS_CORE_PARAM {\n    Protocols = 4;\n}\n%include \"/etc/ganesha/storage-console.conf\"\n",
     "/etc/avahi/avahi-daemon.conf": "[server]\nuse-ipv4=yes\n\n[reflector]\nenable-reflector=no\n",
     "/etc/wsdd-server/defaults": "WSDD_PARAMS=\"\"\n",
+    "/etc/default/useradd": "SHELL=/bin/sh\nHOME=/home\n",
 };
 const rejected = code => Promise.reject({ exit_status: code, message: `exit ${code}` });
 let smbMax = "SMB3";
@@ -139,8 +140,32 @@ const user = { name: "testuser", password: "test", shell: "/usr/sbin/nologin", g
     await NAS.createUser({ ...user, homeMode: "existing", existingShare: "Media", homePath: "/srv/data2/Media/testuser" });
     assert(!calls.some(c => c[0] === "net" && c[1] === "conf" && ["addshare", "setparm", "delparm"].includes(c[2])));
     calls = [];
+    await assert.rejects(NAS.createUser({ ...user, homeMode: "private", homePath: "/srv/data1/testuser" }),
+        /choose an existing parent under \/home\b/);
+    files[mountConfig] = "/srv/data1\n/srv/data2\n";
+    calls = [];
     await NAS.createUser({ ...user, homeMode: "private", homePath: "/srv/data1/testuser" });
     assert(calls.find(c => c[0] === "useradd").includes("--no-create-home"));
+    // Home parents come from useradd's defaults and the configured data mounts, nothing built in.
+    const savedMounts = files["/etc/storage-console/data-mounts.conf"];
+    files["/etc/storage-console/data-mounts.conf"] = "/srv/data1\n/srv/data2 | zfs\n";
+    assert.deepStrictEqual(Array.from(await NAS.homeBases()), ["/home", "/srv/data1", "/srv/data2"]);
+    files["/etc/storage-console/data-mounts.conf"] = "";
+    assert.deepStrictEqual(Array.from(await NAS.homeBases()), ["/home"]);
+    files["/etc/default/useradd"] = "";
+    assert.deepStrictEqual(Array.from(await NAS.homeBases()), [], "no folder is assumed when the system names none");
+    files["/etc/default/useradd"] = "SHELL=/bin/sh\nHOME=/home\n";
+    files["/etc/storage-console/data-mounts.conf"] = savedMounts;
+    // The host health report is read only from the configured file.
+    await assert.rejects(NAS.loadHostHealth(), /No host health report file is set/);
+    await assert.rejects(NAS.saveHealthFeed("relative.json"), /absolute path/);
+    await assert.rejects(NAS.saveHealthFeed("/a/../b.json"), /absolute path/);
+    await NAS.saveHealthFeed("/srv/host-report/health.json");
+    assert.strictEqual(await NAS.healthFeedPath(), "/srv/host-report/health.json");
+    files["/srv/host-report/health.json"] = JSON.stringify({ version: 1, pools: [] });
+    assert.strictEqual((await NAS.loadHostHealth()).version, 1);
+    await NAS.saveHealthFeed("");
+    assert.strictEqual(await NAS.healthFeedPath(), null);
     assert(calls.some(c => c[0] === "python3"));
     assert(calls.some(c => c[0] === "net" && c[2] === "setparm" && c[4] === "valid users" && c[5] === "testuser"));
     calls = [];
