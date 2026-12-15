@@ -1,7 +1,7 @@
 /* Storage Console – UI. Plain DOM; user data only ever goes into text nodes. */
 "use strict";
 
-const STORAGE_CONSOLE_VERSION = "0.4.0";
+const STORAGE_CONSOLE_VERSION = "0.5.0";
 
 /* ---------------- tiny DOM helpers ---------------- */
 
@@ -26,6 +26,7 @@ function add(el, kids) {
 }
 
 const ICONS = {
+    log: '<path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5M9 12h7M9 16h7"/>',
     logo: '<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 7h6M9 11h6"/><circle cx="12" cy="16.5" r="1.2"/>',
     grid: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
     user: '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/>',
@@ -87,13 +88,7 @@ function switchIn(checked, onchange, disabled) {
         h("input", { type: "checkbox", checked, disabled, onchange: e => onchange(e.target.checked) }), h("span"));
 }
 
-function toast(msg, bad = false) {
-    let box = document.querySelector(".toasts");
-    if (!box) { box = h("div", { class: "toasts" }); document.body.append(box) }
-    const t = h("div", { class: `toast ${bad ? "bad" : ""}`, role: "status" }, msg);
-    box.append(t);
-    setTimeout(() => t.remove(), bad ? 9000 : 4000);
-}
+const toast = (msg, bad = false) => Kit.toast(msg, bad);
 
 /* ---------------- modal ---------------- */
 
@@ -145,7 +140,7 @@ function confirmModal(title, message, label, action, extra) {
 /* ---------------- state ---------------- */
 
 const S = {
-    page: "overview", self: null, admin: null,
+    page: "overview", self: null, admin: null, busy: {}, changes: null,
     ids: null, shares: null, nfs: null, services: null, bindings: null, health: null, mounts: null, deps: null, err: {},
     updateSchedule: null,
     smbProtocol: null,
@@ -239,7 +234,7 @@ const NAV = [
     ["", [["overview", "Overview", "grid"]]],
     ["Privilege", [["users", "Users", "user"], ["groups", "User Groups", "users"], ["shares", "Shared Folders", "folder"]]],
     ["File Services", [["smb", "Win/Mac (SMB)", "smb"], ["nfs", "NFS", "nfs"], ["services", "Service Status", "power"], ["health", "Storage Health", "disk"]]],
-    ["System", [["settings", "Settings", "gear"]]],
+    ["System", [["logs", "Logs", "log"], ["settings", "Settings", "gear"]]],
 ];
 
 function counts() {
@@ -264,7 +259,8 @@ function render() {
                 h("span", { class: "sub" }, `v${STORAGE_CONSOLE_VERSION}`)),
             h("span", { class: "spacer" }), adminChip,
             iconBtn("refresh", "Reload", () => load())),
-        h("div", { class: "main" },
+        S.admin === false ? h("div", { class: "main locked-main" }, Kit.lockScreen("Storage Console", "manages this server's accounts, passwords and shared folders"))
+        : h("div", { class: "main" },
             h("nav", { class: "sidebar" }, NAV.map(([sec, items]) => [
                 sec ? h("div", { class: "sec" }, sec) : null,
                 items.map(([id, label, ic]) => h("a", {
@@ -360,10 +356,56 @@ function installDependency(dep) {
         },
     });
 }
+/* ----- Logs: every change made in Storage Console, with who made it ----- */
+const SC_LOG_HOURS = [[1, "Last hour"], [6, "6 hours"], [24, "24 hours"], [168, "7 days"], [720, "30 days"]];
+async function loadChanges() {
+    S.busy.changes = true; render();
+    try { S.changes = await NAS.changes(S.changeHours || 168); S.err.changes = "" } catch (e) { S.err.changes = e.message }
+    finally { S.busy.changes = false; render() }
+}
+PAGES.logs = () => {
+    if (S.admin === true && S.changes === null && !S.busy.changes && !S.err.changes) setTimeout(() => void loadChanges());
+    const data = S.changes, q = (S.changeSearch || "").trim().toLowerCase();
+    const list = (data?.entries || []).filter(e => !q || `${e.title} ${e.user}`.toLowerCase().includes(q));
+    const zone = data?.timezone || undefined;
+    const when = at => new Date(at * 1000).toLocaleString([], { timeZone: zone, day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+    return [
+        pageHead("Logs", "Every change made in Storage Console (accounts, groups, shared folders, NFS, services), with who made it. Passwords are never recorded."),
+        errBanner("changes"),
+        h("div", { class: "panel" },
+            h("div", { class: "toolbar" },
+                h("select", { "aria-label": "Time", onchange: e => { S.changeHours = Number(e.target.value); void loadChanges() } },
+                    SC_LOG_HOURS.map(([v, l]) => h("option", { value: v, selected: v === (S.changeHours || 168) ? "" : null }, l))),
+                h("input", { type: "search", placeholder: "Search", value: S.changeSearch || "", "aria-label": "Search logs", "data-fk": "changesearch",
+                    oninput: e => { S.changeSearch = e.target.value; render() } }),
+                h("span", { class: "spacer" }),
+                btn(S.busy.changes ? "Loading…" : "Refresh", () => void loadChanges(), { ic: "refresh", disabled: S.busy.changes })),
+            !data ? h("div", { class: "empty" }, S.busy.changes ? "Loading…" : "")
+                : list.length ? h("table", { class: "grid log-table" },
+                    h("thead", {}, h("tr", {}, h("th", {}, "When"), h("th", {}, "What"), h("th", {}, "By"), h("th", {}))),
+                    h("tbody", {}, list.slice(0, 500).map(e => h("tr", {},
+                        h("td", { class: "nowrap" }, when(e.at)),
+                        h("td", {}, h("div", { class: "name" }, e.title), e.status === "failed" ? h("div", { class: "sub" }, badge("Failed", "bad"), " ", e.error) : null),
+                        h("td", {}, e.user || "—"),
+                        h("td", { class: "act" }, btn("Details", () => {
+                            openModal({ title: e.title, saveLabel: null, render: () => [h("pre", { class: "change-log" }, "Loading…")] });
+                            NAS.change(e.ref).then(r => { const pre = document.querySelector(".change-log"); if (pre) pre.textContent = r.text },
+                                err => { const pre = document.querySelector(".change-log"); if (pre) pre.textContent = err.message });
+                        }, { kind: "small" }))))))
+                    : h("div", { class: "empty" }, "No changes in this time range.")),
+        h("p", { class: "help" }, "Changes from every plugin, sign-ins and the whole system journal are together in Updates > Logs."),
+    ];
+};
+
 PAGES.settings = () => {
     return [
-        pageHead("Settings", "Storage Console's version, data mounts and NAS-container dependencies."),
+        pageHead("Settings", "Alerts, Storage Console's version, data mounts and NAS-container dependencies."),
         adminBanner(),
+        h("div", { class: "panel" },
+            h("div", { class: "panel-title" }, icon("warn"), "Alerts"),
+            h("div", { class: "panel-body" },
+                h("p", {}, "Updates' notifications can tell you when the host health report shows a pool, disk or SMART problem, with the other plugins' alerts (Updates > Settings > Notifications)."),
+                h("div", { class: "row" }, btn("Open Notifications", () => cockpit.jump("/cockpit-settings/settings"))))),
         updatesPanel(),
         dataMountsPanel(),
         h("div", { class: "panel" },
@@ -608,7 +650,7 @@ PAGES.overview = () => {
         typeof PluginUpdate === "undefined" ? null : h("div", { class: "panel ov-version" },
             h("div", { class: "panel-title" }, icon("refresh"), "Storage Console version"),
             h("div", { class: "panel-body" }, PluginUpdate.panel({ name: "Storage Console", repo: "rzv1dk/cockpit-storage-console",
-                installer: "storage-console", version: STORAGE_CONSOLE_VERSION, versionFile: "src/app.js" }))),
+                installer: "storage-console", version: STORAGE_CONSOLE_VERSION, versionFile: "VERSION" }))),
     ];
 };
 
@@ -1696,6 +1738,7 @@ function route() {
     render();
     if (S.page === "smb" && S.admin === true) load("smbProtocol");
     if (S.page === "settings") load("updateSchedule");
+    if (S.page === "logs" && S.admin === true) void loadChanges();
 }
 
 function watchSuperuser() {
@@ -1704,7 +1747,10 @@ function watchSuperuser() {
         const update = () => {
             const was = S.admin;
             S.admin = proxy.Current === "init" ? null : proxy.Current !== "none";
-            if (was !== S.admin) load();
+            if (was !== S.admin) {
+                if (S.admin === true) NAS.ensureHelper().catch(e => toast(e.message, true));
+                load();
+            }
         };
         proxy.wait(update);
         proxy.addEventListener("changed", update);

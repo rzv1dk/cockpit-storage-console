@@ -30,6 +30,42 @@ const NAS = (() => {
     }
     const tryRun = (argv, opts) => run(argv, opts).catch(() => "");
 
+    /* The root helper (cockpit-storage-console-runner): settings files, change records and a few checks.
+       It ships beside this file and is installed as root when missing or out of date. */
+    const RUNNER = "/usr/local/sbin/cockpit-storage-console-runner";
+    const RUNNER_VERSION = 1;
+    const helper = async (args, opts = {}) => JSON.parse(await run([RUNNER, ...args], opts));
+    let helperReady = null;
+    function ensureHelper() {
+        if (!helperReady) helperReady = (async () => {
+            const current = await helper(["version"]).then(r => r.version, () => 0);
+            if (current !== RUNNER_VERSION) {
+                const response = await fetch("cockpit-storage-console-runner", { cache: "no-store" });
+                const text = response.ok ? await response.text() : "";
+                if (!text.startsWith("#!/usr/bin/python3") || !text.includes(`\n# version: ${RUNNER_VERSION}\n`))
+                    fail("The bundled root helper is missing or doesn't match this version. Reinstall Storage Console.");
+                await run(["install", "-d", "-m", "0755", "/usr/local/sbin"]);
+                await cockpit.file(RUNNER, { superuser: "require" }).replace(text);
+                await run(["chmod", "0755", RUNNER]);
+            }
+            await helper(["migrate"]);
+            return true;
+        })().catch(e => { helperReady = null; throw e });
+        return helperReady;
+    }
+    /* Every change is recorded with who made it; passwords never are. */
+    async function recordChange(action, details = "", error = null) {
+        try {
+            await ensureHelper();
+            const user = (await cockpit.user()).name;
+            await run([RUNNER, "record"], { input: JSON.stringify({ action, details, status: error ? "failed" : "ok", error: error ? String(error.message || error) : "" }),
+                environ: [`COCKPIT_STORAGE_CONSOLE_USER=${user}`] });
+        } catch (_) { /* a missing record never blocks the change itself */ }
+    }
+    const changes = async hours => { await ensureHelper(); return helper(["logs", String(hours)]) };
+    const change = async id => helper(["log", id]);
+    const about = async () => { await ensureHelper(); return helper(["about"]) };
+
     async function updateScheduleStatus() {
         if (!await run(["test", "-x", UPDATER], { admin: false }).then(() => true, () => false))
             return { available: false };
@@ -194,8 +230,8 @@ const NAS = (() => {
                     if (!shares.registryEnabled) fail("Samba registry shares are not enabled.");
                     if (shares.shares.some(s => s.name.toLowerCase() === name.toLowerCase())) fail(`A share named ${name} already exists.`);
                     let exists = false;
-                    try { await run(["sh", "-c", '[ -e "$1" ] || [ -L "$1" ]', "home-check", path]); exists = true }
-                    catch (e) { if (e.exitStatus !== 1) throw e }
+                    await ensureHelper();
+                    exists = (await helper(["path-exists", path])).exists;
                     if (exists) fail("The private home path already exists; choose a new folder to avoid exposing existing data.");
                     const parent = path.slice(0, path.lastIndexOf("/")) || "/";
                     const resolved = (await run(["realpath", "-e", "--", parent])).trim();
@@ -1221,7 +1257,8 @@ const NAS = (() => {
 
     /* Where the host's read-only health report is visible to this server. Chosen in
        Storage Health; nothing is assumed. */
-    const HEALTH_FEED_FILE = "/etc/storage-console/health-feed.conf";
+    const ETC = "/etc/cockpit-storage-console";  // /etc/storage-console before 0.5.0; the helper moves it
+    const HEALTH_FEED_FILE = `${ETC}/health-feed.conf`;
     async function healthFeedPath() {
         const line = ((await readFile(HEALTH_FEED_FILE, false)) || "").split("\n")
             .map(l => l.trim()).find(l => l && !l.startsWith("#"));
@@ -1232,9 +1269,8 @@ const NAS = (() => {
         if (path && (!path.startsWith("/") || /[\x00-\x1f]/.test(path) || path.split("/").some(p => p === "." || p === "..")
                 || !path.endsWith(".json")))
             fail("Enter the absolute path of the report's .json file, or leave it empty to turn the feed off.");
-        await run(["install", "-d", "-m", "0755", "/etc/storage-console"]);
-        await writeFile(HEALTH_FEED_FILE, `# Storage Console host health report file\n${path}\n`);
-        await run(["chmod", "0644", HEALTH_FEED_FILE]);
+        await ensureHelper();
+        await run([RUNNER, "write-setting", "health-feed"], { input: `# Storage Console host health report file\n${path}\n` });
     }
     async function loadHostHealth() {
         const path = await healthFeedPath();
@@ -1246,7 +1282,7 @@ const NAS = (() => {
         return data;
     }
     async function loadChassis() {
-        const yaml = await readFile("/etc/storage-console/chassis.yaml");
+        const yaml = await readFile(`${ETC}/chassis.yaml`);
         if (yaml !== null) {
             if (yaml.length > 8192) fail("The chassis configuration exceeds 8 KiB.");
             const parsed = await run(["python3", "-I", "-c",
@@ -1267,7 +1303,7 @@ const NAS = (() => {
             }
             return validateChassis(config.model, bays, emptyPorts);
         }
-        const text = await readFile("/etc/storage-console/chassis.json");
+        const text = await readFile(`${ETC}/chassis.json`);
         if (!text) return null;
         const { model, bays = {} } = JSON.parse(text);
         return validateChassis(model, bays, {});
@@ -1291,7 +1327,7 @@ const NAS = (() => {
         catch (_) { acl = "ACL details unavailable (getfacl missing or access denied)."; }
         return { stat, acl };
     }
-    const DATA_MOUNTS_FILE = "/etc/storage-console/data-mounts.conf";
+    const DATA_MOUNTS_FILE = `${ETC}/data-mounts.conf`;
 
     function parseDataMounts(text) {
         const mounts = new Map();
@@ -1346,10 +1382,9 @@ const NAS = (() => {
 
     async function saveDataMounts(text) {
         const mounts = parseDataMounts(text);
-        await run(["install", "-d", "-m", "0755", "/etc/storage-console"]);
         const content = [...mounts].map(([path, type]) => type ? `${path} | ${type}` : path).join("\n");
-        await writeFile(DATA_MOUNTS_FILE, `# Storage Console expected data mounts\n${content}\n`);
-        await run(["chmod", "0644", DATA_MOUNTS_FILE]);
+        await ensureHelper();
+        await run([RUNNER, "write-setting", "data-mounts"], { input: `# Storage Console expected data mounts\n${content}\n` });
     }
     function exportUsers(users) {
         return { format: "storage-console-users", version: 1, exportedAt: new Date().toISOString(),
@@ -1471,8 +1506,8 @@ const NAS = (() => {
         return Promise.all(DEPENDENCIES.map(async dep => {
             const missing = [];
             for (const command of dep.commands) {
-                try { await run(["sh", "-c", 'PATH=/usr/sbin:/usr/bin:/sbin:/bin; command -v "$1" >/dev/null', "dependency-check", command], { admin: false }) }
-                catch (_) { missing.push(command) }
+                const found = await helper(["has-command", command], { admin: false }).then(r => r.found, () => null);
+                if (found === false || (found === null && !await run(["which", command], { admin: false }).then(() => true, () => false))) missing.push(command);
             }
             return { ...dep, missing };
         }));
@@ -1564,6 +1599,37 @@ const NAS = (() => {
         return { source: f[0], size: +f[1], used: +f[2], avail: +f[3], mount: f.slice(4).join(" ") };
     }
 
+    const who = a => typeof a === "string" ? a : a?.name || a?.user || "";
+    const CHANGES = {
+        createUser: a => `created user ${who(a)}`, updateUser: a => `changed user ${who(a)}`, deleteUser: a => `deleted user ${who(a)}`,
+        setLinuxPassword: a => `set the login password of ${who(a)}`, setSambaPassword: a => `set the SMB password of ${who(a)}`,
+        setSambaEnabled: (a, on) => `${on === false ? "turned off" : "turned on"} SMB access for ${who(a)}`,
+        createGroup: a => `created group ${who(a)}`, setGroupMembers: a => `changed the members of ${who(a)}`, deleteGroup: a => `deleted group ${who(a)}`,
+        saveShare: a => `saved shared folder ${who(a)}`, deleteShare: a => `deleted shared folder ${who(a)}`,
+        saveNfs: () => "saved NFS exports", switchNfs: () => "switched the NFS server",
+        serviceAction: (a, b) => `${typeof b === "string" ? b : "changed"} ${who(a) || "a service"}`, installService: a => `installed ${who(a) || "a service"}`,
+        saveBinding: a => `changed where ${who(a) || "a service"} listens`, saveSmbProtocol: () => "changed the SMB protocol versions",
+        saveSmbSigning: () => "changed SMB signing", saveHealthFeed: () => "set the host health report file",
+        saveDataMounts: () => "changed the expected data mounts", installDependency: a => `installed ${who(a) || "a package"}`,
+        importUsers: () => "imported users",
+    };
+    /* Details for a record: the arguments, without anything secret. */
+    const SECRET = /pass(word)?|secret|token|key/i;
+    const describeArgs = args => (JSON.stringify(args, (k, v) => SECRET.test(k) ? undefined : v, 2) || "").slice(0, 8000);
+    const recorded = (name, fn) => async (...args) => {
+        const details = /Password$/.test(name) ? "" : describeArgs(args);
+        try {
+            const result = await fn(...args);
+            void recordChange(CHANGES[name](...args).trim(), details);
+            return result;
+        } catch (e) {
+            void recordChange(CHANGES[name](...args).trim(), details, e);
+            throw e;
+        }
+    };
+    const RECORDED = { createUser, updateUser, deleteUser, setLinuxPassword, setSambaPassword, setSambaEnabled, createGroup, setGroupMembers, deleteGroup, saveShare, deleteShare, saveNfs, switchNfs, serviceAction, installService, saveBinding, saveSmbProtocol, saveSmbSigning, saveHealthFeed, saveDataMounts, installDependency, importUsers };
+    const R = Object.fromEntries(Object.entries(RECORDED).map(([name, fn]) => [name, recorded(name, fn)]));
+
     return {
         SHELLS, NFS_FILE, run, normPath, folderSize, volumeOf,
         loadIdentities, createUser, updateUser, deleteUser, setLinuxPassword, setSambaPassword, setSambaEnabled,
@@ -1575,5 +1641,7 @@ const NAS = (() => {
         listDirs, loadHostHealth, healthFeedPath, saveHealthFeed, homeBases, loadChassis, folderPermissions, loadDataMounts, saveDataMounts,
         loadDependencies, installDependency, latestGithubRelease, compareRelease, updateScheduleStatus, saveUpdateSchedule,
         exportUsers, exportShares, validateUserImport, previewUserImport, importUsers,
+        ensureHelper, recordChange, changes, change, about,
+        ...R,
     };
 })();

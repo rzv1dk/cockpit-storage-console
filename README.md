@@ -14,6 +14,7 @@ Storage Console is a [Cockpit](https://cockpit-project.org/) page for running a 
 - **Network bindings**: restrict where each file-sharing service listens or advertises itself. Service Status shows the configured binding. Choose interfaces in the Configure dialog; NFS-Ganesha binds to one address on the selected interface. These control local listeners, not client access.
 - **Containers**: detects LXC, where the kernel NFS server can't run, and uses NFS-Ganesha there.
 - **Storage Health**: optional read-only host-side ZFS and SMART report, including pool capacity, scrub results, disk errors, and stale-report warnings. Requires separate host setup described below.
+- **Logs**: every change made in Storage Console (accounts, groups, shared folders, NFS, services, settings), with who made it, its result and the details. Passwords are never recorded. Records are in `/var/log/cockpit-storage-console` and also appear in Updates > Logs.
 - **Settings**: Storage Console's version, data mounts and supported container dependencies. Install, update and remove it in **Updates → Plugins** with the other plugins; if the earlier automatic updater is still on, Settings offers to turn it off.
 - **Export and import**: export users and share details as JSON; preview user imports and skip existing usernames. Imported users have locked passwords and a no-login shell; see the safety notes below.
 
@@ -87,7 +88,7 @@ scripts/deploy.sh --uninstall server1
 
 ## Optional Proxmox host health feed
 
-The optional five-bay Minisforum chassis illustration is shown only when `/etc/storage-console/chassis.yaml`
+The optional five-bay Minisforum chassis illustration is shown only when `/etc/cockpit-storage-console/chassis.yaml`
 (or `chassis.json`) exists on the server running Cockpit. Without one, Storage Health shows the pools and disks only. YAML support requires `python3-yaml`; existing `chassis.json` files
 still work when there is no YAML file. The shared front-view drawing supports `N5`, `N5 Pro`,
 `N5 Air` and `N5 Max`. For example:
@@ -178,3 +179,7 @@ Releases published before this change carry only their checksums.
 ### Earlier automatic updater
 
 Earlier versions offered a scheduled GitHub updater (`host/storage-console-updater`). Updates now come from Settings' Plugins page, so Settings no longer sets it up; if it's still enabled on a server, Settings shows it and offers **Turn off**.
+
+## Root helper and settings
+
+Storage Console's root helper, `/usr/local/sbin/cockpit-storage-console-runner`, keeps its settings files (`/etc/cockpit-storage-console`: expected data mounts, the host health report file, the chassis layout) and its change records, and answers the checks that used to be shell commands. The installer puts it in place; otherwise the page installs it the first time it opens with administrative access. From 0.5.0, `/etc/storage-console` is moved to `/etc/cockpit-storage-console` automatically. Without administrative access, Storage Console shows a lock screen. The version is in `VERSION`.

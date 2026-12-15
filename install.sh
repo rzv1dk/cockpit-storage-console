@@ -117,8 +117,11 @@ for f in manifest.json index.html app.js nas.js app.css; do
     [ -f "$SRC/$f" ] && [ ! -L "$SRC/$f" ] || die "missing plugin file: $f"
     cp "$SRC/$f" "$STAGE/$f"
 done
-# The Overview's version check and update (from 0.4.0; older releases don't have it).
-if [ -f "$SRC/plugin-update.js" ] && [ ! -L "$SRC/plugin-update.js" ]; then cp "$SRC/plugin-update.js" "$STAGE/plugin-update.js"; fi
+# Files newer releases add (older releases don't have them): the shared kit, the Overview's version
+# check and update (0.4.0), and the root helper (0.5.0).
+for f in cockpit-kit.js plugin-update.js cockpit-storage-console-runner; do
+    if [ -f "$SRC/$f" ] && [ ! -L "$SRC/$f" ]; then cp "$SRC/$f" "$STAGE/$f"; fi
+done
 chmod 0755 "$STAGE"; chmod 0644 "$STAGE"/*
 
 $SUDO mkdir -p "$(dirname "$DEST")"
@@ -127,9 +130,17 @@ $SUDO cp -R "$STAGE" "$DEST"
 if [ "$MODE" = "system" ]; then $SUDO chown -R root:root "$DEST"; fi
 say "Installed Storage Console to $DEST"
 
+# The root helper: installed as root, then it moves /etc/storage-console to /etc/cockpit-storage-console.
+# Without root here, the page installs it the first time it opens with administrative access.
+if [ -f "$STAGE/cockpit-storage-console-runner" ] && { [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; }; then
+    $SUDO install -m 0755 "$STAGE/cockpit-storage-console-runner" /usr/local/sbin/cockpit-storage-console-runner &&
+        $SUDO /usr/local/sbin/cockpit-storage-console-runner migrate >/dev/null &&
+        say "Installed the root helper /usr/local/sbin/cockpit-storage-console-runner"
+fi
+
 if [ "$MODE" = "system" ]; then
     command -v cockpit-bridge >/dev/null 2>&1 || say "note: Cockpit isn't installed (sudo apt install cockpit)."
-    for u in /home/*/.local/share/cockpit/$NAME; do
+    for u in /home/*/.local/share/cockpit/"$NAME"; do
         [ -e "$u" ] && say "note: $u overrides this install for that user; remove it to use the system copy."
     done
 fi

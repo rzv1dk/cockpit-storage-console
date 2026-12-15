@@ -17,6 +17,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Shared kit
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd "src" && sha256sum -c --quiet "$GITHUB_WORKSPACE/kit.sha256")
+          if master=$(curl -fsSL https://raw.githubusercontent.com/rzv1dk/cockpit-settings/main/kit/kit.sha256); then
+            [ "$master" = "$(cat kit.sha256)" ] || echo "::warning::The shared kit differs from rzv1dk/cockpit-settings kit/. Copy the newer files in."
+          fi
 
       - name: Check syntax
         run: |
@@ -25,6 +33,13 @@ jobs:
           python3 -c 'compile(open("host/storage-console-health").read(), "host/storage-console-health", "exec")'
           sh -n install.sh
           bash -n scripts/deploy.sh
+          shellcheck install.sh scripts/deploy.sh
+          python3 -c 'compile(open("src/cockpit-storage-console-runner").read(), "runner", "exec")'
+          version=$(cat VERSION)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          grep -Fx "const STORAGE_CONSOLE_VERSION = \"$version\";" src/app.js
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then [[ "$GITHUB_REF_NAME" == "v$version" ]]; fi
+          python3 tests/runner.test.py
 
       - name: Run simulated safety tests
         run: |
@@ -35,6 +50,8 @@ jobs:
         run: |
           pip install --quiet playwright
           python3 tests/ui/ui.test.py
+          python3 -m playwright install --with-deps webkit >/dev/null
+          UI_BROWSER=webkit python3 tests/ui/ui.test.py
 
       - name: Work out version
         id: ver

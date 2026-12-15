@@ -52,8 +52,8 @@ HEALTH = {
 FILES = {
     "/etc/samba/smb.conf": "[global]\ninclude = registry\n",
     "/etc/default/useradd": "SHELL=/bin/sh\nHOME=/home\n",
-    "/etc/storage-console/data-mounts.conf": "/srv/data1\n/srv/data2 | zfs\n",
-    "/etc/storage-console/health-feed.conf": "/srv/host-report/health.json\n",
+    "/etc/cockpit-storage-console/data-mounts.conf": "/srv/data1\n/srv/data2 | zfs\n",
+    "/etc/cockpit-storage-console/health-feed.conf": "/srv/host-report/health.json\n",
     "/srv/host-report/health.json": json.dumps(HEALTH),
     "/etc/exports": "/srv/data2/Media 192.0.2.0/24(ro,sync,no_subtree_check)\n",
 }
@@ -61,11 +61,25 @@ CHASSIS = ("image: minisforum-n5-front\nmodel: N5 Pro\nbays:\n"
            f"  1: {{sata_port: 1, wwn: {WWN[0]}}}\n  2: {{sata_port: 2, wwn: {WWN[1]}}}\n  3: {{sata_port: 3, wwn: null}}\n")
 SERVER = r"""
 window.ranCommands = [];
+window.kitTestConfirm = q => { (window.confirmed = window.confirmed || []).push(q.title); return true; };
 window.stubSpawn = argv => {
     const [cmd, a1, a2] = argv;
     window.ranCommands.push(argv);
-    if (cmd === "curl") return argv[argv.length - 1].includes("api.github.com") ? JSON.stringify({tag_name: "v0.1.0"}) : 'const STORAGE_CONSOLE_VERSION = "9.9.9";\n';
+    if (cmd === "curl") return argv[argv.length - 1].includes("api.github.com") ? JSON.stringify({tag_name: "v0.1.0"}) : "9.9.9\n";
     if (cmd === "test" && a2 === "/usr/local/sbin/cockpit-plugins-update") return "";
+    if (cmd === "/usr/local/sbin/cockpit-storage-console-runner") {
+        if (a1 === "version") return JSON.stringify({version: 1});
+        if (a1 === "migrate") return JSON.stringify({done: []});
+        if (a1 === "record") { (window.records = window.records || []).push(argv); return JSON.stringify({id: "20261215T100000Z-0a1b2c3d"}); }
+        if (a1 === "logs") return JSON.stringify({timezone: "Etc/UTC", hours: 168, entries: [
+            {at: Math.floor(Date.now() / 1000) - 600, title: "created user alice", user: "tester", status: "ok", ref: "20261215T100000Z-0a1b2c3d"},
+            {at: Math.floor(Date.now() / 1000) - 900, title: "deleted shared folder Old", user: "tester", status: "failed", error: "no such share", ref: "20261215T095500Z-0a1b2c3e"}]});
+        if (a1 === "log") return JSON.stringify({text: "created user alice\nBy: tester\n"});
+        if (a1 === "about") return JSON.stringify({version: 1, notify: true});
+        if (a1 === "path-exists") return JSON.stringify({exists: false});
+        if (a1 === "has-command") return JSON.stringify({found: true});
+        if (a1 === "write-setting") return JSON.stringify({saved: a2});
+    }
     if (cmd === "/usr/local/sbin/cockpit-plugins-update") return "== storage-console\n  installing 9.9.9\n";
     if (cmd === "getent" && a1 === "passwd" && argv.length === 2) return [
         "root:x:0:0:root:/root:/bin/bash",
@@ -92,7 +106,7 @@ window.stubSpawn = argv => {
     return "";
 };
 """
-PAGES = {"overview": "Overview", "users": "Users", "groups": "User Groups", "shares": "Shared Folders",
+PAGES = {"logs": "Logs", "overview": "Overview", "users": "Users", "groups": "User Groups", "shares": "Shared Folders",
          "smb": "Win/Mac (SMB)", "nfs": "NFS", "services": "Service Status", "health": "Storage Health",
          "settings": "Settings"}
 
@@ -100,7 +114,7 @@ PAGES = {"overview": "Overview", "users": "Users", "groups": "User Groups", "sha
 def run(page, base, chassis):
     files = dict(FILES)
     if chassis:
-        files["/etc/storage-console/chassis.yaml"] = CHASSIS
+        files["/etc/cockpit-storage-console/chassis.yaml"] = CHASSIS
     stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
     files["/srv/host-report/health.json"] = files["/srv/host-report/health.json"].replace("COLLECTED", stamp)
     parsed = {"image": "minisforum-n5-front", "model": "N5 Pro",
@@ -120,11 +134,18 @@ def run(page, base, chassis):
         if name == "overview" and not chassis:
             # The version check reads STORAGE_CONSOLE_VERSION from the main branch, and Update now runs Updates' installer.
             page.wait_for_selector(".pu >> text=Update available: v9.9.9 (main branch)", timeout=10000)
-            page.once("dialog", lambda d: d.accept())
+            page.evaluate("delete window.kitTestConfirm")  # the real dialog, once
             page.click(".pu button:text-is('Update now')")
+            page.click(".ck-dialog button.ck-ok")
             page.wait_for_selector(".pu >> text=Finished: reload Cockpit to load the new version", timeout=10000)
             assert ["/usr/local/sbin/cockpit-plugins-update", "--user", "tester", "--only", "storage-console"] in page.evaluate("window.ranCommands")
             page.evaluate("sessionStorage.clear()")
+        if name == "logs" and not chassis:
+            page.wait_for_selector(".log-table >> text=created user alice", timeout=10000)
+            assert page.locator(".log-table >> text=no such share").count() == 1
+            page.locator(".log-table button:has-text('Details')").first.click()
+            page.wait_for_selector("pre.change-log:has-text('By: tester')", timeout=5000)
+            page.keyboard.press("Escape")
         if name == "users":
             page.wait_for_selector("text=alice", timeout=10000)
         if name == "shares":
@@ -147,7 +168,7 @@ with tempfile.TemporaryDirectory() as folder:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_port}/storage-console/index.html"
     with sync_playwright() as p:
-        browser = p.chromium.launch(channel="chrome", args=["--no-sandbox"])
+        browser = (p.webkit.launch() if os.environ.get("UI_BROWSER") == "webkit" else p.chromium.launch(channel="chrome", args=["--no-sandbox"]))
         errors = []
         for chassis in (False, True):
             page = browser.new_page(viewport={"width": 1280, "height": 900})
@@ -155,7 +176,13 @@ with tempfile.TemporaryDirectory() as folder:
             page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
             run(page, base, chassis)
             page.close()
+        locked = browser.new_page(viewport={"width": 1280, "height": 900})
+        locked.add_init_script("window.limitedAccess = true;")
+        locked.goto(f"{base}?load=locked#/users")
+        locked.wait_for_selector("h1:text-is('Administrative access needed')", timeout=10000)
+        assert locked.locator(".sidebar").count() == 0
+        locked.close()
         browser.close()
     server.shutdown()
     assert not errors, "\n".join(errors)
-print("All nine pages rendered without script errors; the Overview's version check and update work; the chassis illustration is hidden without a chassis file and drawn with one.")
+print("All ten pages rendered without script errors; Logs shows change records; the Overview's version check and update work; the chassis illustration is hidden without a chassis file and drawn with one.")

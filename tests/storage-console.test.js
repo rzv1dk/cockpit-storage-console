@@ -18,6 +18,7 @@ const files = {
 const rejected = code => Promise.reject({ exit_status: code, message: `exit ${code}` });
 let smbMax = "SMB3";
 const cockpit = {
+    user: () => Promise.resolve({ name: "tester" }),
     file(p) {
         return {
             read: () => ({ then: resolve => Promise.resolve(resolve(files[p] ?? null, "old")), finally: fn => Promise.resolve(files[p] ?? null).finally(fn) }),
@@ -65,7 +66,16 @@ const cockpit = {
             return targetExists ? Promise.resolve("") : rejected(1);
         if (argv[0] === "findmnt") return Promise.resolve("zfs\n");
         if (argv[0] === "realpath") return Promise.resolve(argv[argv.length - 1] + "\n");
-        if (argv[0] === "sh" && argv[3] === "home-check") return rejected(1);
+        if (argv[0] === "/usr/local/sbin/cockpit-storage-console-runner") {
+            const answers = { version: { version: 1 }, migrate: { done: [] }, record: { id: "x" }, "path-exists": { exists: false },
+                "has-command": { found: true }, "write-setting": { saved: argv[2] } };
+            if (answers[argv[1]]) {
+                const p = Promise.resolve(JSON.stringify(answers[argv[1]]));
+                const target = { "health-feed": "health-feed.conf", "data-mounts": "data-mounts.conf" }[argv[2]];
+                p.input = data => { if (argv[1] === "write-setting" && target) files[`/etc/cockpit-storage-console/${target}`] = data };
+                return p;
+            }
+        }
         if (argv[0] === "net" && argv[1] === "conf" && argv[2] === "list")
             return Promise.resolve("[global]\n[Media]\npath = /srv/data2/Media\n");
         if (argv[0] === "curl") return Promise.resolve('{"tag_name":"v0.1.0","published_at":"2026-11-24T00:00:00Z"}');
@@ -109,7 +119,7 @@ const user = { name: "testuser", password: "test", shell: "/usr/sbin/nologin", g
 
 (async () => {
     assert.strictEqual((await NAS.loadDataMounts()).length, 0);
-    const mountConfig = "/etc/storage-console/data-mounts.conf";
+    const mountConfig = "/etc/cockpit-storage-console/data-mounts.conf";
     files[mountConfig] = "/mnt/portable | ext4\n/mnt/archive\n";
     const mounts = await NAS.loadDataMounts();
     assert(!mounts[0].mounted && mounts[0].actual === "zfs");
@@ -147,21 +157,24 @@ const user = { name: "testuser", password: "test", shell: "/usr/sbin/nologin", g
     await NAS.createUser({ ...user, homeMode: "private", homePath: "/srv/data1/testuser" });
     assert(calls.find(c => c[0] === "useradd").includes("--no-create-home"));
     // Home parents come from useradd's defaults and the configured data mounts, nothing built in.
-    const savedMounts = files["/etc/storage-console/data-mounts.conf"];
-    files["/etc/storage-console/data-mounts.conf"] = "/srv/data1\n/srv/data2 | zfs\n";
+    const savedMounts = files["/etc/cockpit-storage-console/data-mounts.conf"];
+    files["/etc/cockpit-storage-console/data-mounts.conf"] = "/srv/data1\n/srv/data2 | zfs\n";
     assert.deepStrictEqual(Array.from(await NAS.homeBases()), ["/home", "/srv/data1", "/srv/data2"]);
-    files["/etc/storage-console/data-mounts.conf"] = "";
+    files["/etc/cockpit-storage-console/data-mounts.conf"] = "";
     assert.deepStrictEqual(Array.from(await NAS.homeBases()), ["/home"]);
     files["/etc/default/useradd"] = "";
     assert.deepStrictEqual(Array.from(await NAS.homeBases()), [], "no folder is assumed when the system names none");
     files["/etc/default/useradd"] = "SHELL=/bin/sh\nHOME=/home\n";
-    files["/etc/storage-console/data-mounts.conf"] = savedMounts;
+    files["/etc/cockpit-storage-console/data-mounts.conf"] = savedMounts;
     // The host health report is read only from the configured file.
     await assert.rejects(NAS.loadHostHealth(), /No host health report file is set/);
     await assert.rejects(NAS.saveHealthFeed("relative.json"), /absolute path/);
     await assert.rejects(NAS.saveHealthFeed("/a/../b.json"), /absolute path/);
     await NAS.saveHealthFeed("/srv/host-report/health.json");
     assert.strictEqual(await NAS.healthFeedPath(), "/srv/host-report/health.json");
+    // Every change is recorded through the root helper, with what changed.
+    await new Promise(r => setTimeout(r, 20));
+    assert.ok(calls.some(c => c[0] === "/usr/local/sbin/cockpit-storage-console-runner" && c[1] === "record"), "a change record is written");
     files["/srv/host-report/health.json"] = JSON.stringify({ version: 1, pools: [] });
     assert.strictEqual((await NAS.loadHostHealth()).version, 1);
     await NAS.saveHealthFeed("");

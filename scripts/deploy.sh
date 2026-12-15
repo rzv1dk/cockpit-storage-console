@@ -34,6 +34,7 @@ for host in "${HOSTS[@]}"; do
     echo "=== $host"
     if [ "$LOCAL" -eq 1 ]; then
         remote_dir="/tmp/storage-console-deploy.$$"
+        # shellcheck disable=SC2029  # $remote_dir is chosen here, on purpose
         if tar -C "$ROOT" -cz install.sh src | ssh "$host" "mkdir -p '$remote_dir' && tar -xz -C '$remote_dir'" &&
            ssh -t "$host" "sh '$remote_dir/install.sh' ${EXTRA[*]:-}; rc=\$?; rm -rf '$remote_dir'; exit \$rc"; then :
         else failed+=("$host"); fi

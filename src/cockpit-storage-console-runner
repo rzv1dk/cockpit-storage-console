@@ -1,0 +1,188 @@
+#!/usr/bin/python3 -I
+# cockpit-storage-console-runner: Storage Console's root helper. Keeps its settings files and change
+# records, and answers the few checks the page used to make with a shell. Installed by the page (and
+# by the installers) as /usr/local/sbin/cockpit-storage-console-runner; changes here are overwritten.
+# version: 1
+"""Commands (JSON on standard output, errors on standard error with exit status 1):
+  version | about | migrate
+  record                 a change record, as JSON on standard input: {"action", "details", "status", "error"}
+  logs HOURS | log ID    change records
+  read-setting NAME      one of Storage Console's settings files (data-mounts, health-feed, chassis-yaml, chassis-json)
+  write-setting NAME     the new contents on standard input
+  path-exists PATH       whether a path exists (a file, folder or link), for checking a new home folder
+  has-command NAME       whether a command is installed (run without administrative access too)
+"""
+import contextlib
+import datetime
+import json
+import os
+import pwd
+import re
+import shutil
+import sys
+import time
+import uuid
+from pathlib import Path
+
+VERSION = 1
+RUNNER = "/usr/local/sbin/cockpit-storage-console-runner"
+PREFIX = "" if os.path.realpath(sys.argv[0]) == RUNNER else os.environ.get("COCKPIT_STORAGE_CONSOLE_TEST_ROOT", "")
+P = lambda path: Path(PREFIX + path)  # noqa: E731
+ETC, LOGS, OLD_ETC = P("/etc/cockpit-storage-console"), P("/var/log/cockpit-storage-console"), P("/etc/storage-console")
+SETTINGS = {"data-mounts": "data-mounts.conf", "health-feed": "health-feed.conf", "chassis-yaml": "chassis.yaml", "chassis-json": "chassis.json"}
+RUN_ID = re.compile(r"\d{8}T\d{6}Z-[0-9a-f]{8}")
+COMMAND = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}")
+
+
+def fail(message):
+    raise ValueError(message)
+
+
+def need_root():
+    if os.geteuid() != 0 and not PREFIX:
+        fail("Administrative access is required.")
+
+
+def acting_user():
+    if os.environ.get("COCKPIT_STORAGE_CONSOLE_USER"):
+        return os.environ["COCKPIT_STORAGE_CONSOLE_USER"][:64]
+    if os.environ.get("PKEXEC_UID", "").isdigit():
+        with contextlib.suppress(KeyError):
+            return pwd.getpwuid(int(os.environ["PKEXEC_UID"])).pw_name
+    return os.environ.get("SUDO_USER") or "an administrator"
+
+
+def record(action, details="", status="ok", error=""):
+    """A change record: shown in Storage Console's Logs and in Updates > Logs."""
+    need_root()
+    LOGS.mkdir(parents=True, exist_ok=True, mode=0o750)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ident = now.strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:8]
+    user = acting_user()
+    action, details, error = str(action)[:200], str(details)[:20000], str(error)[:2000]
+    status = "failed" if status == "failed" else "ok"
+    log = LOGS / f"{ident}.log"
+    log.write_text(f"{action}\nBy: {user}\nAt: {now.astimezone().isoformat(timespec='seconds')}\nResult: {status}\n"
+                   + (f"Error: {error}\n" if error else "") + f"\n{details.rstrip()}\n")
+    log.chmod(0o640)
+    (LOGS / f"{ident}.json").write_text(json.dumps({"id": ident, "action": f"Storage Console: {action}", "status": status,
+                                                    "started": now.isoformat(), "finished": now.isoformat(), "user": user,
+                                                    **({"error": error} if error else {})}))
+    return {"id": ident}
+
+
+def changes(hours):
+    if hours not in (1, 6, 24, 168, 720):
+        fail("Invalid log filter.")
+    since = int(time.time()) - hours * 3600
+    entries = []
+    for p in sorted(LOGS.glob("*.json"), key=lambda p: p.name, reverse=True)[:2000] if LOGS.is_dir() else []:
+        if p.is_symlink() or not RUN_ID.fullmatch(p.stem):
+            continue
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            r = json.loads(p.read_text())
+            at = int(datetime.datetime.fromisoformat(r["started"]).timestamp())
+            if at < since:
+                break
+            entries.append({"at": at, "title": str(r.get("action", "")).removeprefix("Storage Console: ")[:200],
+                            "user": r.get("user", ""), "status": r.get("status", "ok"), "error": r.get("error", ""), "ref": r.get("id")})
+    zone = ""
+    with contextlib.suppress(OSError):
+        zone = os.path.realpath("/etc/localtime").split("zoneinfo/", 1)[1]
+    return {"entries": entries, "timezone": zone, "hours": hours}
+
+
+def read_log(ident):
+    if not RUN_ID.fullmatch(ident or ""):
+        fail("Invalid log ID.")
+    p = LOGS / f"{ident}.log"
+    if p.is_symlink() or not p.is_file():
+        fail("Log is unavailable.")
+    return {"text": p.read_text(errors="replace")[-128 * 1024:]}
+
+
+def setting_path(name):
+    if name not in SETTINGS:
+        fail("Unknown setting.")
+    return ETC / SETTINGS[name]
+
+
+def read_setting(name):
+    path = setting_path(name)
+    if path.is_symlink() or not path.is_file():
+        return {"exists": False, "text": ""}
+    return {"exists": True, "text": path.read_text(errors="replace")[:65536]}
+
+
+def write_setting(name, text):
+    need_root()
+    path = setting_path(name)
+    if len(text) > 65536 or "\0" in text:
+        fail("The setting is too long or not text.")
+    ETC.mkdir(parents=True, exist_ok=True, mode=0o755)
+    tmp = path.with_name(f".{path.name}.new")
+    tmp.write_text(text)
+    tmp.chmod(0o644)
+    tmp.replace(path)
+    return {"saved": name}
+
+
+def migrate():
+    """Move /etc/storage-console (before 0.5.0) to /etc/cockpit-storage-console. Safe to repeat."""
+    need_root()
+    done = []
+    if OLD_ETC.is_dir() and not OLD_ETC.is_symlink():
+        ETC.mkdir(parents=True, exist_ok=True, mode=0o755)
+        for item in OLD_ETC.iterdir():
+            if not (ETC / item.name).exists():
+                shutil.move(str(item), str(ETC / item.name))
+        shutil.rmtree(OLD_ETC, ignore_errors=True)
+        done.append(f"{OLD_ETC} moved to {ETC}")
+        record("moved settings to /etc/cockpit-storage-console", "\n".join(done))
+    return {"done": done}
+
+
+def about():
+    return {"version": VERSION, "runner": RUNNER, "settings": str(ETC), "logs": str(LOGS),
+            "notify": Path("/usr/local/sbin/cockpit-notify").is_file()}
+
+
+def main(args):
+    if args == ["version"]:
+        return {"version": VERSION}
+    if args == ["about"]:
+        return about()
+    if args == ["migrate"]:
+        return migrate()
+    if args == ["record"]:
+        data = json.loads(sys.stdin.read(65536) or "{}")
+        if not isinstance(data, dict) or not data.get("action"):
+            fail("Invalid record.")
+        return record(data["action"], data.get("details", ""), data.get("status", "ok"), data.get("error", ""))
+    if len(args) == 2 and args[0] == "logs" and args[1].isdigit():
+        return changes(int(args[1]))
+    if len(args) == 2 and args[0] == "log":
+        return read_log(args[1])
+    if len(args) == 2 and args[0] == "read-setting":
+        return read_setting(args[1])
+    if len(args) == 2 and args[0] == "write-setting":
+        return write_setting(args[1], sys.stdin.read(65537))
+    if len(args) == 2 and args[0] == "path-exists":
+        if not args[1].startswith("/") or "\0" in args[1]:
+            fail("Give an absolute path.")
+        path = Path(args[1])
+        return {"exists": path.exists() or path.is_symlink()}
+    if len(args) == 2 and args[0] == "has-command":
+        if not COMMAND.fullmatch(args[1]):
+            fail("Invalid command name.")
+        os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
+        return {"found": bool(shutil.which(args[1]))}
+    fail("Unknown command.")
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(main(sys.argv[1:])))
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(str(error) or "Failed.", file=sys.stderr)
+        sys.exit(1)

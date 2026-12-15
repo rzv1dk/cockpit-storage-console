@@ -6,7 +6,7 @@
     "menu": {
         "index": {
             "label": "Storage Console",
-            "order": 35,
+            "order": 43,
             "keywords": [
                 {
                     "matches": [
