@@ -60,8 +60,13 @@ FILES = {
 CHASSIS = ("image: minisforum-n5-front\nmodel: N5 Pro\nbays:\n"
            f"  1: {{sata_port: 1, wwn: {WWN[0]}}}\n  2: {{sata_port: 2, wwn: {WWN[1]}}}\n  3: {{sata_port: 3, wwn: null}}\n")
 SERVER = r"""
+window.ranCommands = [];
 window.stubSpawn = argv => {
     const [cmd, a1, a2] = argv;
+    window.ranCommands.push(argv);
+    if (cmd === "curl") return argv[argv.length - 1].includes("api.github.com") ? JSON.stringify({tag_name: "v0.1.0"}) : 'const STORAGE_CONSOLE_VERSION = "9.9.9";\n';
+    if (cmd === "test" && a2 === "/usr/local/sbin/cockpit-plugins-update") return "";
+    if (cmd === "/usr/local/sbin/cockpit-plugins-update") return "== storage-console\n  installing 9.9.9\n";
     if (cmd === "getent" && a1 === "passwd" && argv.length === 2) return [
         "root:x:0:0:root:/root:/bin/bash",
         "alice:x:1001:1001:Alice Example:/srv/data1/alice:/usr/sbin/nologin",
@@ -112,6 +117,14 @@ def run(page, base, chassis):
             page.wait_for_selector("text=tank", timeout=10000)
             drawn = page.locator(".n5-chassis").count()
             assert drawn == (1 if chassis else 0), f"chassis panel count {drawn} with chassis={chassis}"
+        if name == "overview" and not chassis:
+            # The version check reads STORAGE_CONSOLE_VERSION from the main branch, and Update now runs Updates' installer.
+            page.wait_for_selector(".pu >> text=Update available: v9.9.9 (main branch)", timeout=10000)
+            page.once("dialog", lambda d: d.accept())
+            page.click(".pu button:text-is('Update now')")
+            page.wait_for_selector(".pu >> text=Finished: reload Cockpit to load the new version", timeout=10000)
+            assert ["/usr/local/sbin/cockpit-plugins-update", "--user", "tester", "--only", "storage-console"] in page.evaluate("window.ranCommands")
+            page.evaluate("sessionStorage.clear()")
         if name == "users":
             page.wait_for_selector("text=alice", timeout=10000)
         if name == "shares":
@@ -145,4 +158,4 @@ with tempfile.TemporaryDirectory() as folder:
         browser.close()
     server.shutdown()
     assert not errors, "\n".join(errors)
-print("All nine pages rendered without script errors; the chassis illustration is hidden without a chassis file and drawn with one.")
+print("All nine pages rendered without script errors; the Overview's version check and update work; the chassis illustration is hidden without a chassis file and drawn with one.")

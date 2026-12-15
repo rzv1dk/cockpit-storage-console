@@ -1,7 +1,7 @@
 /* Storage Console – UI. Plain DOM; user data only ever goes into text nodes. */
 "use strict";
 
-const STORAGE_CONSOLE_VERSION = "0.3.2";
+const STORAGE_CONSOLE_VERSION = "0.4.0";
 
 /* ---------------- tiny DOM helpers ---------------- */
 
@@ -335,8 +335,8 @@ function updatesPanel() {
         h("div", { class: "panel-body" },
             h("p", {}, `Storage Console ${STORAGE_CONSOLE_VERSION}`),
             h("p", {}, "Install, update and remove Storage Console in ",
-                h("a", { href: "#", onclick: e => { e.preventDefault(); cockpit.jump("/cockpit-settings/plugins") } }, "Settings → Plugins"),
-                ", together with the other plugins. It checks GitHub for newer versions each time it opens."),
+                h("a", { href: "#", onclick: e => { e.preventDefault(); cockpit.jump("/cockpit-settings/plugins") } }, "Updates → Plugins"),
+                ", together with the other plugins, or with Update now on the Overview."),
             schedule?.enabled ? h("div", { class: "banner warn" }, icon("warn"), h("div", { class: "txt" },
                 h("b", {}, "The earlier automatic updater is still on. "),
                 `It installs new releases ${schedule.frequency === "weekly" ? `weekly on ${["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][schedule.weekday]}`
@@ -605,6 +605,10 @@ PAGES.overview = () => {
             tile("nfs", "nfs", "c-green", "NFS", `${state(nfs)} · ${n(S.nfs?.exports.length, "export", "exports")}`),
             tile("services", "power", "c-slate", "Service Status", "Start, stop and enable services"),
             tile("health", "disk", "c-blue", "Storage Health", S.health ? `${S.health.pools.length} host pools` : "Host status unavailable")),
+        typeof PluginUpdate === "undefined" ? null : h("div", { class: "panel ov-version" },
+            h("div", { class: "panel-title" }, icon("refresh"), "Storage Console version"),
+            h("div", { class: "panel-body" }, PluginUpdate.panel({ name: "Storage Console", repo: "rzv1dk/cockpit-storage-console",
+                installer: "storage-console", version: STORAGE_CONSOLE_VERSION, versionFile: "src/app.js" }))),
     ];
 };
 

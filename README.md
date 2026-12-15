@@ -13,7 +13,7 @@ Storage Console is a [Cockpit](https://cockpit-project.org/) page for running a 
 - **Network bindings**: restrict where each file-sharing service listens or advertises itself. Service Status shows the configured binding. Choose interfaces in the Configure dialog; NFS-Ganesha binds to one address on the selected interface. These control local listeners, not client access.
 - **Containers**: detects LXC, where the kernel NFS server can't run, and uses NFS-Ganesha there.
 - **Storage Health**: optional read-only host-side ZFS and SMART report, including pool capacity, scrub results, disk errors, and stale-report warnings. Requires separate host setup described below.
-- **Settings**: Storage Console's version, data mounts and supported container dependencies. Install, update and remove it in **Settings → Plugins** with the other plugins; if the earlier automatic updater is still on, Settings offers to turn it off.
+- **Settings**: Storage Console's version, data mounts and supported container dependencies. Install, update and remove it in **Updates → Plugins** with the other plugins; if the earlier automatic updater is still on, Settings offers to turn it off.
 - **Export and import**: export users and share details as JSON; preview user imports and skip existing usernames. Imported users have locked passwords and a no-login shell; see the safety notes below.
 
 Privileged actions run through Cockpit's administrative access. Commands use argument arrays, and the few shell snippets are fixed scripts with arguments passed separately. Names and paths are checked before use.

@@ -314,3 +314,4 @@ table.grid td.size { min-width: 150px; }
 .row.between { justify-content: space-between; }
 table.grid tr.off td { opacity: .6; }
 .topbar .brand .sub { font-weight: 400; opacity: .8; font-size: 13px; }
+.ov-version { margin-top: 18px; }

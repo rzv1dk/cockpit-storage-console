@@ -117,6 +117,8 @@ for f in manifest.json index.html app.js nas.js app.css; do
     [ -f "$SRC/$f" ] && [ ! -L "$SRC/$f" ] || die "missing plugin file: $f"
     cp "$SRC/$f" "$STAGE/$f"
 done
+# The Overview's version check and update (from 0.4.0; older releases don't have it).
+if [ -f "$SRC/plugin-update.js" ] && [ ! -L "$SRC/plugin-update.js" ]; then cp "$SRC/plugin-update.js" "$STAGE/plugin-update.js"; fi
 chmod 0755 "$STAGE"; chmod 0644 "$STAGE"/*
 
 $SUDO mkdir -p "$(dirname "$DEST")"
