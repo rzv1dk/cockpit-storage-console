@@ -5,7 +5,7 @@ Storage Console is a [Cockpit](https://cockpit-project.org/) page for running a 
 
 ## Features
 
-- **Overview**: status tiles (users, shared folders, SMB, NFS, storage health), a warning for any storage problem, recent changes and the file services, in the same layout as every plugin in the collection. At the bottom, **Storage Console version** shows the installed version and the newest on GitHub (the latest release, or the main branch if newer); when there is a newer one, **Update now** installs it with the Updates plugin's installer and offers **Reload Cockpit**. Updating needs [Updates](https://github.com/rzv1dk/cockpit-settings) installed.
+- **Overview**: status tiles (users, shared folders, SMB, NFS, storage health), a warning for any storage problem, recent changes and the file services, in the same layout as every plugin in the collection. At the bottom, **Storage Console version** shows the installed version and the newest on GitHub (the latest release, or the main branch if newer); when there is a newer one, **Update now** installs it with the Updates plugin's installer and offers **Reload Cockpit**. Updating needs [Updates](https://github.com/rzv1dk/cockpit-updates) installed.
 - **Users**: create, edit and delete local accounts; set login and SMB passwords; specify an unused UID and home path; optionally create a private SMB home share; "file access only" accounts; sort by name, UID, GID and other columns.
 - **User groups**: create groups and manage their members. The `sudo` group is shown as *administrators*, and you can't lock yourself out of it.
 - **Shared folders (Samba)**: per-user and per-group Read only, Read/Write and Deny permissions; guest access; hidden shares; recycle bin; **Time Machine** targets with an optional size limit; folder sizes and free space on the volume; a folder picker with filtering and quick locations; sortable columns and a read-only filesystem ACL view.
@@ -30,7 +30,7 @@ Privileged actions run through Cockpit's administrative access. Commands use arg
 
 ## Install
 
-To install or update all five plugins at once (Media Manager, Storage Console, Cloud Sync, Settings and Tailscale), see [Install or update everything](https://github.com/rzv1dk/cockpit-settings#install-or-update-everything). To install only this one:
+To install or update all five plugins at once (Media Manager, Storage Console, Cloud Sync, Settings and Tailscale), see [Install or update everything](https://github.com/rzv1dk/cockpit-updates#install-or-update-everything). To install only this one:
 
 ```sh
 curl -fsSL https://github.com/rzv1dk/cockpit-storage-console/releases/latest/download/install.sh | sh
