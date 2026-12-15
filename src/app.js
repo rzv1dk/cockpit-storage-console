@@ -327,9 +327,10 @@ function turnOffOldSchedule(schedule) {
 function updatesPanel() {
     const schedule = S.updateSchedule?.schedule;
     return h("div", { class: "panel" },
-        h("div", { class: "panel-title" }, icon("refresh"), "Version and updates"),
+        h("div", { class: "panel-title" }, icon("info"), "About"),
         h("div", { class: "panel-body" },
             h("p", {}, `Storage Console ${STORAGE_CONSOLE_VERSION}`),
+            h("p", { class: "muted" }, "Settings: /etc/cockpit-storage-console · Change records: /var/log/cockpit-storage-console · Root helper: /usr/local/sbin/cockpit-storage-console-runner"),
             h("p", {}, "Install, update and remove Storage Console in ",
                 h("a", { href: "#", onclick: e => { e.preventDefault(); cockpit.jump("/cockpit-settings/plugins") } }, "Updates → Plugins"),
                 ", together with the other plugins, or with Update now on the Overview."),
@@ -399,14 +400,13 @@ PAGES.logs = () => {
 
 PAGES.settings = () => {
     return [
-        pageHead("Settings", "Alerts, Storage Console's version, data mounts and NAS-container dependencies."),
+        pageHead("Settings", "Alerts, data mounts, NAS-container dependencies, and where things are kept."),
         adminBanner(),
         h("div", { class: "panel" },
             h("div", { class: "panel-title" }, icon("warn"), "Alerts"),
             h("div", { class: "panel-body" },
                 h("p", {}, "Updates' notifications can tell you when the host health report shows a pool, disk or SMART problem, with the other plugins' alerts (Updates > Settings > Notifications)."),
                 h("div", { class: "row" }, btn("Open Notifications", () => cockpit.jump("/cockpit-settings/settings"))))),
-        updatesPanel(),
         dataMountsPanel(),
         h("div", { class: "panel" },
             h("div", { class: "panel-title" }, icon("download"), "NAS-container dependencies",
@@ -424,6 +424,7 @@ PAGES.settings = () => {
                 h("p", { class: "help" }, "Install buttons require Cockpit administrative access and use the NAS container's apt repositories. Some packages can start services."),
                 h("p", { class: "help" }, "Optional file-sharing services such as NFS, Avahi and WS-Discovery can be installed on the Service Status page. Cockpit, systemd and apt are platform requirements and are not installed here."),
                 h("p", { class: "help" }, "ZFS and SMART checks run on the Proxmox host, not in this container. Host tools and the read-only host collector must be installed or maintained on Proxmox; this page cannot install them."))),
+        updatesPanel(),
     ];
 };
 
@@ -630,23 +631,38 @@ PAGES.overview = () => {
     const smb = S.services?.find(s => s.key === "smbd.service");
     const nfs = S.services?.find(s => s.key === "nfs-server.service");
     const state = s => !s ? "…" : !s.installed ? "Not installed" : s.active === "active" ? "Running" : "Stopped";
-    const tile = (page, ic, color, title, sub) => h("button", { class: "tile", type: "button", onclick: () => cockpit.location.go([page]) },
-        h("span", { class: `tic ${color}` }, icon(ic)), h("span", {}, h("div", { class: "tt" }, title), h("div", { class: "ts" }, sub)));
-    const n = (v, one, many) => v === undefined || v === null ? "…" : `${v} ${v === 1 ? one : many}`;
+    const go = page => () => cockpit.location.go([page]);
+    const count = v => v === undefined || v === null ? "…" : String(v);
+    const running = s => s?.installed && s.active === "active";
+    const pools = S.health?.pools || [];
+    const unhealthy = pools.filter(p => p.state !== "ONLINE" || (p.disks || []).some(d => (d.state && d.state !== "ONLINE") || d.smart?.state === "FAILED"));
+    if (S.admin === true && S.changes === null && !S.busy.changes && !S.err.changes) setTimeout(() => void loadChanges());
+    const recent = (S.changes?.entries || []).slice(0, 6);
+    const services = (S.services || []).filter(s => s.installed);
     return [
-        pageHead("Overview", "Manage who can access this NAS and what they can see."),
+        pageHead("Overview", "Who can access this NAS, what they can see, and how its file services and disks are doing."),
         adminBanner(),
-        h("div", { class: "tiles-sec" }, "Privilege"),
-        h("div", { class: "tiles" },
-            tile("users", "user", "c-blue", "Users", n(S.ids?.users.length, "account", "accounts")),
-            tile("groups", "users", "c-violet", "User Groups", n(S.ids?.groups.length, "group", "groups")),
-            tile("shares", "folder", "c-amber", "Shared Folders", n(S.shares?.shares.length, "folder", "folders"))),
-        h("div", { class: "tiles-sec" }, "File Services"),
-        h("div", { class: "tiles" },
-            tile("smb", "smb", "c-teal", "Win/Mac (SMB)", state(smb)),
-            tile("nfs", "nfs", "c-green", "NFS", `${state(nfs)} · ${n(S.nfs?.exports.length, "export", "exports")}`),
-            tile("services", "power", "c-slate", "Service Status", "Start, stop and enable services"),
-            tile("health", "disk", "c-blue", "Storage Health", S.health ? `${S.health.pools.length} host pools` : "Host status unavailable")),
+        unhealthy.length ? h("div", { class: "banner bad" }, icon("warn"), h("div", { class: "txt" }, h("b", {}, "Storage problem: "),
+            unhealthy.map(p => `${p.name} (${p.state})`).join(", "), ". ", h("a", { href: "#/health", onclick: e => { e.preventDefault(); cockpit.location.go(["health"]) } }, "See Storage Health"))) : null,
+        Kit.tiles([
+            { icon: icon("user"), color: "blue", label: "Users", value: count(S.ids?.users.length), sub: `accounts · ${count(S.ids?.groups.length)} groups`, onclick: go("users") },
+            { icon: icon("folder"), color: "amber", label: "Shared folders", value: count(S.shares?.shares.length), sub: "SMB shares", onclick: go("shares") },
+            { icon: icon("smb"), color: !smb ? "slate" : running(smb) ? "green" : "amber", label: "Win/Mac (SMB)", value: state(smb), sub: "Samba", onclick: go("smb") },
+            { icon: icon("nfs"), color: !nfs ? "slate" : running(nfs) ? "green" : "slate", label: "NFS", value: state(nfs), sub: `${count(S.nfs?.exports.length)} exports`, onclick: go("nfs") },
+            { icon: icon("disk"), color: !S.health ? "slate" : unhealthy.length ? "red" : "green", label: "Storage health",
+              value: !S.health ? "Unknown" : unhealthy.length ? "Problem" : "Healthy", sub: S.health ? `${pools.length} host pool${pools.length === 1 ? "" : "s"}` : "no host report", onclick: go("health") }], "Status"),
+        h("div", { class: "cols ov-cols" },
+            h("div", { class: "panel" }, h("div", { class: "panel-title" }, icon("log"), "Recent changes"),
+                recent.length ? h("table", { class: "grid" }, h("tbody", {}, recent.map(e => h("tr", { class: "click", onclick: go("logs") },
+                    h("td", {}, h("div", { class: "name" }, e.title), h("div", { class: "sub" }, e.user ? `by ${e.user}` : "")),
+                    h("td", { class: "nowrap sub" }, new Date(e.at * 1000).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })),
+                    h("td", {}, e.status === "failed" ? badge("Failed", "bad") : null)))))
+                    : h("div", { class: "empty" }, S.changes ? "No changes in the last 7 days." : "Loading…")),
+            h("div", { class: "panel" }, h("div", { class: "panel-title" }, icon("power"), "Services"),
+                services.length ? h("table", { class: "grid" }, h("tbody", {}, services.slice(0, 8).map(sv => h("tr", { class: "click", onclick: go("services") },
+                    h("td", {}, h("div", { class: "name" }, sv.label || sv.name || sv.key), h("div", { class: "sub mono" }, sv.key)),
+                    h("td", {}, badge(sv.active === "active" ? "Running" : "Stopped", sv.active === "active" ? "ok" : ""))))))
+                    : h("div", { class: "empty" }, S.services ? "No file-sharing services installed." : "Loading…"))),
         typeof PluginUpdate === "undefined" ? null : h("div", { class: "panel ov-version" },
             h("div", { class: "panel-title" }, icon("refresh"), "Storage Console version"),
             h("div", { class: "panel-body" }, PluginUpdate.panel({ name: "Storage Console", repo: "rzv1dk/cockpit-storage-console",

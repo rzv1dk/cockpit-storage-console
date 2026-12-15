@@ -315,3 +315,6 @@ table.grid td.size { min-width: 150px; }
 table.grid tr.off td { opacity: .6; }
 .topbar .brand .sub { font-weight: 400; opacity: .8; font-size: 13px; }
 .ov-version { margin-top: 18px; }
+.ov-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; margin-bottom: 16px; align-items: start; }
+.ov-cols .panel + .panel { margin-top: 0; }
+.grid tr.click { cursor: pointer; } .grid tr.click:hover td { background: var(--panel-2, rgba(127,127,127,.08)); } td.nowrap { white-space: nowrap; }
