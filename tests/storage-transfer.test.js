@@ -4,7 +4,13 @@ const root=path.resolve(__dirname,"..");
 let calls=[], pw="existing:x:1001:1001:Existing:/home/existing:/bin/bash\n", gr="existing:x:1001:\nsudo:x:27:existing\n", smb="orphan:1012:Orphan\n", sambaError=false, race=false;
 const reject=code=>Promise.reject({exit_status:code,message:`exit ${code}`});
 const cockpit={
-    spawn(argv) {
+    spawn(argv, opts) {
+        if(argv[0]==="/usr/local/sbin/cockpit-storage-console-runner") {
+            if(argv[1]==="version") return Promise.resolve(JSON.stringify({version:2}));
+            if(argv[1]==="exec") { let done; const p=new Promise(r=>{done=r}); p.input=data=>{const q=JSON.parse(data); const inner=cockpit.spawn(q.argv,opts); if(q.input!==undefined&&inner.input) inner.input(q.input); done(inner)}; return p }
+            if(argv[1]==="make-home") { calls.push(["make-home",...argv.slice(2)]); return Promise.resolve(JSON.stringify({made:argv[2]})) }
+            const r=Promise.resolve(JSON.stringify({done:[]})); r.input=()=>{}; return r;
+        }
         const a=Array.from(argv); calls.push(a);
         if(a[0]==="getent" && a[1]==="passwd") {
             if(a.length===2) return Promise.resolve(pw);

@@ -1,8 +1,8 @@
 /* Storage Console – system layer.
  *
- * Every privileged action is an argv array passed to cockpit.spawn (never a
- * shell string), runs with superuser:"require" so it fails loudly instead of
- * half-succeeding, and every name/path is validated before use.
+ * Every privileged action is an argv array (never a shell string), validated before use, and run through the root
+ * helper (cockpit-storage-console-runner exec), which runs only the programs Storage Console uses. It runs with
+ * superuser:"require" so it fails loudly instead of half-succeeding. Configuration files are written by the helper too.
  */
 "use strict";
 
@@ -13,7 +13,16 @@ const NAS = (() => {
 
     /* ---------- process helpers ---------- */
 
-    function run(argv, { input, admin = true, environ } = {}) {
+    /* With administrative access, a program runs through the root helper's allowlist; the helper itself, and its
+       installation, run directly. The output, errors and exit status are the program's own either way. */
+    async function run(argv, { input, admin = true, environ, direct = false } = {}) {
+        if (admin && !direct && argv[0] !== RUNNER) {
+            await ensureHelper();
+            return spawnOnce([RUNNER, "exec"], { admin, input: JSON.stringify({ argv, input, environ }), label: argv[0] });
+        }
+        return spawnOnce(argv, { input, admin, environ });
+    }
+    function spawnOnce(argv, { input, admin, environ, label = argv[0] }) {
         return new Promise((resolve, reject) => {
             const opts = { err: "message" };
             if (admin) opts.superuser = "require";
@@ -21,7 +30,7 @@ const NAS = (() => {
             const proc = cockpit.spawn(argv, opts);
             proc.then(out => resolve(out), ex => {
                 const msg = (ex && (ex.message || ex.problem)) || String(ex);
-                const err = new Error(`${argv[0]}: ${msg}`.trim());
+                const err = new Error(`${label}: ${msg}`.trim());
                 err.exitStatus = ex && ex.exit_status;
                 reject(err);
             });
@@ -33,7 +42,7 @@ const NAS = (() => {
     /* The root helper (cockpit-storage-console-runner): settings files, change records and a few checks.
        It ships beside this file and is installed as root when missing or out of date. */
     const RUNNER = "/usr/local/sbin/cockpit-storage-console-runner";
-    const RUNNER_VERSION = 1;
+    const RUNNER_VERSION = 2;
     const helper = async (args, opts = {}) => JSON.parse(await run([RUNNER, ...args], opts));
     let helperReady = null;
     function ensureHelper() {
@@ -44,9 +53,9 @@ const NAS = (() => {
                 const text = response.ok ? await response.text() : "";
                 if (!text.startsWith("#!/usr/bin/python3") || !text.includes(`\n# version: ${RUNNER_VERSION}\n`))
                     fail("The bundled root helper is missing or doesn't match this version. Reinstall Storage Console.");
-                await run(["install", "-d", "-m", "0755", "/usr/local/sbin"]);
+                await run(["install", "-d", "-m", "0755", "/usr/local/sbin"], { direct: true });
                 await cockpit.file(RUNNER, { superuser: "require" }).replace(text);
-                await run(["chmod", "0755", RUNNER]);
+                await run(["chmod", "0755", RUNNER], { direct: true });
             }
             await helper(["migrate"]);
             return true;
@@ -82,9 +91,11 @@ const NAS = (() => {
         const f = cockpit.file(path, admin ? { superuser: "require" } : {});
         return f.read().finally(() => f.close());
     }
-    function writeFile(path, content) {
-        const f = cockpit.file(path, { superuser: "require" });
-        return f.replace(content).finally(() => f.close());
+    /* Configuration files are written (or, with null, removed) by the root helper. With expect, the file must still
+       hold that text, or nothing is written. */
+    async function writeFile(path, content, expect) {
+        await ensureHelper();
+        return helper(["write-file"], { input: JSON.stringify({ path, text: content, ...(expect !== undefined ? { expect } : {}) }) });
     }
 
     /* ---------- validation ---------- */
@@ -179,18 +190,8 @@ const NAS = (() => {
     }
 
     async function createEmptyHome(path, name, parent) {
-        await run(["python3", "-c", [
-            "import os,pwd,sys",
-            "path,name,parent=sys.argv[1:]",
-            "assert os.path.dirname(path)==parent and os.path.realpath(parent)==parent",
-            "user=pwd.getpwnam(name)",
-            "pfd=os.open(parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)",
-            "os.mkdir(os.path.basename(path),0o700,dir_fd=pfd)",
-            "fd=os.open(os.path.basename(path),os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=pfd)",
-            "os.fchown(fd,user.pw_uid,user.pw_gid)",
-            "os.fchmod(fd,0o700)",
-            "os.close(fd); os.close(pfd)",
-        ].join("\n"), path, name, parent]);
+        await ensureHelper();
+        await helper(["make-home", path, name, parent]);
     }
 
     async function createUser({ name, fullname = "", password, groups = [], shell, smb, home = true, uid = "", homePath = "", homeMode = "default", existingShare = "" }) {
@@ -1128,23 +1129,21 @@ const NAS = (() => {
         await run(["install", "-d", "-m", "0700", "/var/backups/storage-console"]);
         const running = [];
         for (const unit of units) if ((await unitState(unit)).ActiveState === "active") running.push(unit);
-        const file = cockpit.file(path, { superuser: "require" });
         const attempted = [];
-        let appliedTag;
+        let applied = false;
         try {
-            const snapshot = await new Promise((resolve, reject) =>
-                file.read().then((content, tag) => resolve({ content, tag }), reject));
-            if (snapshot.content !== before) fail("Configuration changed while preparing the update. Reload and retry.");
+            if (await readFile(path, true) !== before) fail("Configuration changed while preparing the update. Reload and retry.");
             await run(["cp", "-a", "--", path, backup]);
-            appliedTag = await file.replace(text, snapshot.tag);
+            await writeFile(path, text, before);
+            applied = true;
             for (const unit of running) {
                 attempted.push(unit);
                 await run(["systemctl", "restart", unit]);
                 if ((await unitState(unit)).ActiveState !== "active") fail(`${unit} did not reach active state.`);
             }
         } catch (e) {
-            if (appliedTag === undefined) throw e;
-            try { await file.replace(before, appliedTag) }
+            if (!applied) throw e;
+            try { await writeFile(path, before, text) }
             catch (restore) { throw new Error(`${e.message} Config restore failed: ${restore.message}. Backup: ${backup}`) }
             const failures = [];
             for (const unit of attempted) {
@@ -1154,7 +1153,7 @@ const NAS = (() => {
                 } catch (_) { failures.push(unit) }
             }
             throw new Error(`${e.message} Configuration restored. ${failures.length ? `Service recovery failed: ${failures.join(", ")}.` : "Affected services recovered."} Backup: ${backup}`);
-        } finally { file.close() }
+        }
         return { backup, restarted: attempted };
     }
     const SMB_PROTOCOLS = [

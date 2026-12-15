@@ -49,5 +49,50 @@ with tempfile.TemporaryDirectory() as folder:
     assert helper("has-command", "sh")[1] == {"found": True}
     assert helper("has-command", "no-such-command-here")[1] == {"found": False}
     assert helper("has-command", "sh; rm -rf /")[0] == 1
+    # exec: only the programs Storage Console uses; their output, errors and exit status come straight back.
+    def run(argv, stdin=None, **extra):
+        return subprocess.run(["python3", str(runner), "exec"], input=json.dumps({"argv": argv, "input": stdin, **extra}),
+                              capture_output=True, text=True, env=env, timeout=30)
+    done = run(["getent", "passwd", "root"])
+    assert done.returncode == 0 and done.stdout.startswith("root:"), done
+    done = run(["test", "-d", "/no/such/folder"])
+    assert done.returncode == 1 and done.stdout == "" and done.stderr == ""
+    done = run(["cat"], stdin="passed through stdin\n")
+    assert done.stdout == "passed through stdin\n"
+    for argv, why in [(["sh", "-c", "id"], "isn't one of the programs"), (["python3", "-c", "1"], "isn't one of the programs"),
+                      (["/bin/sh"], "isn't one of the programs"), (["rm", "-rf", "/srv"], "only used for Storage Console's own"),
+                      (["rm", "-f", "--", "/run/storage-console-binding.x/../../etc"], "only used for Storage Console's own"),
+                      (["mktemp", "-d"], "only used for checking"), (["find", "/", "-delete"], "only used to list"),
+                      (["find", "/", "-exec", "id", ";"], "only used to list"), (["timeout", "5", "sh"], "only used to measure"),
+                      (["cp", "/etc/shadow", "/tmp/x"], "only used to keep backups"),
+                      (["cp", "-a", "--", "/etc/samba/smb.conf", "/var/backups/storage-console/../../../etc/x"], "only used to keep backups")]:
+        done = run(argv)
+        assert done.returncode == 1 and why in done.stderr, (argv, done.stderr)
+    done = run(["sh"], environ=["LD_PRELOAD=/x"])
+    assert done.returncode == 1
+    assert run(["mktemp", "/run/storage-console-binding.XXXXXXXX"]).returncode in (0, 1)  # allowed (may fail without /run access)
+    # write-file: only the configuration files it manages, replaced only if unchanged since they were read.
+    conf = root / "etc/samba/smb.conf"
+    conf.parent.mkdir(parents=True)
+    conf.write_text("[global]\n")
+    conf.chmod(0o640)
+    assert helper("write-file", stdin=json.dumps({"path": "/etc/samba/smb.conf", "text": "[global]\nnew\n", "expect": "[global]\n"}))[0] == 0
+    assert conf.read_text() == "[global]\nnew\n" and conf.stat().st_mode & 0o777 == 0o640
+    rc, err = helper("write-file", stdin=json.dumps({"path": "/etc/samba/smb.conf", "text": "x", "expect": "[global]\n"}))
+    assert rc == 1 and "changed while preparing" in err and conf.read_text() == "[global]\nnew\n"
+    for path in ("/etc/shadow", "/etc/samba/../shadow", "relative/smb.conf", "/etc/sambax/smb.conf"):
+        assert helper("write-file", stdin=json.dumps({"path": path, "text": "x"}))[0] == 1, path
+    assert helper("write-file", stdin=json.dumps({"path": "/etc/exports.d/storage-console.exports", "text": "/srv 192.0.2.0/24(rw)\n"}))[0] == 0
+    assert helper("write-file", stdin=json.dumps({"path": "/etc/exports.d/storage-console.exports", "text": None}))[0] == 0
+    assert not (root / "etc/exports.d/storage-console.exports").exists()
+    (root / "etc/ganesha").mkdir(parents=True)
+    (root / "etc/ganesha/ganesha.conf").symlink_to("/etc/hostname")
+    assert helper("write-file", stdin=json.dumps({"path": "/etc/ganesha/ganesha.conf", "text": "x"}))[0] == 1
+    # make-home: an empty private folder directly inside a real one.
+    (root / "srv/data1").mkdir(parents=True)
+    assert helper("make-home", "/srv/data1/alice", "root", "/srv/data1")[0] == 0
+    assert (root / "srv/data1/alice").is_dir() and (root / "srv/data1/alice").stat().st_mode & 0o777 == 0o700
+    assert helper("make-home", "/srv/data1/alice", "root", "/srv/data1")[0] == 1, "an existing folder isn't taken over"
+    assert helper("make-home", "/srv/data1/x/bob", "root", "/srv/data1")[0] == 1
     assert 'os.path.realpath(sys.argv[0]) == RUNNER else os.environ.get("COCKPIT_STORAGE_CONSOLE_TEST_ROOT"' in runner.read_text()
-print("Storage Console helper: move from /etc/storage-console, settings files, change records, path and command checks tests passed.")
+print("Storage Console helper: move from /etc/storage-console, settings files, change records, path and command checks, allowed programs, managed files and home folders tests passed.")

@@ -62,20 +62,32 @@ CHASSIS = ("image: minisforum-n5-front\nmodel: N5 Pro\nbays:\n"
 SERVER = r"""
 window.ranCommands = [];
 window.kitTestConfirm = q => { (window.confirmed = window.confirmed || []).push(q.title); return true; };
-window.stubSpawn = argv => {
+window.execCommands = [];
+/* Commands with administrative access go through the helper's exec; answer them as the program itself would. */
+window.stubSpawn = (argv, input, options) => {
+    if (argv[0] === "/usr/local/sbin/cockpit-storage-console-runner" && argv[1] === "exec") {
+        const request = JSON.parse(input);
+        window.execCommands.push(request.argv);
+        return window.baseStub(request.argv, request.input || "", options);
+    }
+    return window.baseStub(argv, input, options);
+};
+window.baseStub = argv => {
     const [cmd, a1, a2] = argv;
     window.ranCommands.push(argv);
     if (cmd === "curl") return argv[argv.length - 1].includes("api.github.com") ? JSON.stringify({tag_name: "v0.1.0"}) : "9.9.9\n";
     if (cmd === "test" && a2 === "/usr/local/sbin/cockpit-plugins-update") return "";
     if (cmd === "/usr/local/sbin/cockpit-storage-console-runner") {
-        if (a1 === "version") return JSON.stringify({version: 1});
+        if (a1 === "version") return JSON.stringify({version: 2});
+        if (a1 === "write-file") return JSON.stringify({saved: "file"});
+        if (a1 === "make-home") return JSON.stringify({made: a2});
         if (a1 === "migrate") return JSON.stringify({done: []});
         if (a1 === "record") { (window.records = window.records || []).push(argv); return JSON.stringify({id: "20261215T100000Z-0a1b2c3d"}); }
         if (a1 === "logs") return JSON.stringify({timezone: "Etc/UTC", hours: 168, entries: [
             {at: Math.floor(Date.now() / 1000) - 600, title: "created user alice", user: "tester", status: "ok", ref: "20261215T100000Z-0a1b2c3d"},
             {at: Math.floor(Date.now() / 1000) - 900, title: "deleted shared folder Old", user: "tester", status: "failed", error: "no such share", ref: "20261215T095500Z-0a1b2c3e"}]});
         if (a1 === "log") return JSON.stringify({text: "created user alice\nBy: tester\n"});
-        if (a1 === "about") return JSON.stringify({version: 1, notify: true});
+        if (a1 === "about") return JSON.stringify({version: 2, notify: true});
         if (a1 === "path-exists") return JSON.stringify({exists: false});
         if (a1 === "has-command") return JSON.stringify({found: true});
         if (a1 === "write-setting") return JSON.stringify({saved: a2});
@@ -152,8 +164,10 @@ def run(page, base, chassis):
             page.wait_for_selector("text=Media", timeout=10000)
         bad = page.locator(".banner.bad").all_inner_texts()
         assert not bad, f"{name}: error banner {bad}"
+        EXECUTED.extend(page.evaluate("window.execCommands"))
 
 
+EXECUTED = []
 with tempfile.TemporaryDirectory() as folder:
     web = Path(folder)
     (web / "base1").mkdir()
@@ -190,4 +204,11 @@ with tempfile.TemporaryDirectory() as folder:
         browser.close()
     server.shutdown()
     assert not errors, "\n".join(errors)
+# Every command the pages ran with administrative access went through the helper, and its allowlist accepts it.
+import importlib.machinery
+helper = importlib.machinery.SourceFileLoader("storage_console_helper", str(repo / "src/cockpit-storage-console-runner")).load_module()
+helper.shutil.which = lambda program, path=None: "/usr/bin/" + program
+assert len(EXECUTED) > 10, EXECUTED
+for argv in EXECUTED:
+    helper.check_argv(argv)
 print("All ten pages rendered without script errors; Logs shows change records; the Overview's version check and update work; the chassis illustration is hidden without a chassis file and drawn with one.")

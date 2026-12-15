@@ -27,6 +27,18 @@ const cockpit = {
         };
     },
     spawn(argv, opts) {
+        // Commands with administrative access go through the helper's exec: answer as the program would.
+        if (argv[0] === "/usr/local/sbin/cockpit-storage-console-runner" && argv[1] === "exec") {
+            let resolve;
+            const p = new Promise(r => { resolve = r });
+            p.input = data => {
+                const request = JSON.parse(data);
+                const inner = cockpit.spawn(request.argv, opts);
+                if (request.input !== undefined && inner.input) inner.input(request.input);
+                resolve(inner);
+            };
+            return p;
+        }
         calls.push(Array.from(argv));
         if (argv[0] === "ls" && argv[2] === "/sys/class/net") return Promise.resolve("lo\neth0\nwg0\n");
         if (argv[0] === "ip" && argv[1] === "-j" && argv[2] === "address")
@@ -67,7 +79,20 @@ const cockpit = {
         if (argv[0] === "findmnt") return Promise.resolve("zfs\n");
         if (argv[0] === "realpath") return Promise.resolve(argv[argv.length - 1] + "\n");
         if (argv[0] === "/usr/local/sbin/cockpit-storage-console-runner") {
-            const answers = { version: { version: 1 }, migrate: { done: [] }, record: { id: "x" }, "path-exists": { exists: false },
+            if (argv[1] === "write-file") {
+                let resolve;
+                const p = new Promise(r => { resolve = r });
+                p.input = data => {
+                    const { path: target, text, expect } = JSON.parse(data);
+                    calls.push(["write-file", target]);
+                    if (expect !== undefined && (files[target] ?? null) !== expect) { resolve(Promise.reject({ exit_status: 1, message: "The configuration changed" })); return }
+                    if (text === null) delete files[target]; else files[target] = text;
+                    resolve(JSON.stringify({ saved: target }));
+                };
+                return p;
+            }
+            if (argv[1] === "make-home") { calls.push(["make-home", ...argv.slice(2)]); return Promise.resolve(JSON.stringify({ made: argv[2] })); }
+            const answers = { version: { version: 2 }, migrate: { done: [] }, record: { id: "x" }, "path-exists": { exists: false },
                 "has-command": { found: true }, "write-setting": { saved: argv[2] } };
             if (answers[argv[1]]) {
                 const p = Promise.resolve(JSON.stringify(answers[argv[1]]));
@@ -179,20 +204,20 @@ const user = { name: "testuser", password: "test", shell: "/usr/sbin/nologin", g
     assert.strictEqual((await NAS.loadHostHealth()).version, 1);
     await NAS.saveHealthFeed("");
     assert.strictEqual(await NAS.healthFeedPath(), null);
-    assert(calls.some(c => c[0] === "python3"));
+    assert(calls.some(c => c[0] === "make-home"), "the empty home folder is made by the helper");
     assert(calls.some(c => c[0] === "net" && c[2] === "setparm" && c[4] === "valid users" && c[5] === "testuser"));
     calls = [];
     await NAS.updateUser("testuser", change, current, [], "otheruser");
     const mod = calls.find(c => c[0] === "usermod");
     assert(mod.includes("--home") && !mod.includes("-m") && !mod.includes("--move-home"));
-    assert(!calls.some(c => ["python3", "mv", "chown", "chmod"].includes(c[0])));
+    assert(!calls.some(c => ["python3", "make-home", "mv", "chown", "chmod"].includes(c[0])));
     calls = [];
     targetExists = false;
     await assert.rejects(NAS.updateUser("testuser", change, current, [], "otheruser"), /does not exist/);
     assert(!calls.some(c => c[0] === "usermod"));
     calls = [];
     await NAS.updateUser("testuser", { ...change, createHome: true }, current, [], "otheruser");
-    assert(calls.some(c => c[0] === "python3") && calls.some(c => c[0] === "usermod"));
+    assert(calls.some(c => c[0] === "make-home") && calls.some(c => c[0] === "usermod"));
     calls = [];
     liveHome = "/home/changed";
     await assert.rejects(NAS.updateUser("testuser", change, current, [], "otheruser"), /changed since/);
