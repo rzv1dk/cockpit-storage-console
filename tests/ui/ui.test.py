@@ -206,6 +206,8 @@ with tempfile.TemporaryDirectory() as folder:
     assert not errors, "\n".join(errors)
 # Every command the pages ran with administrative access went through the helper, and its allowlist accepts it.
 import importlib.machinery
+import sys
+sys.dont_write_bytecode = True  # no __pycache__ beside the plugin files, which are packaged as they are
 helper = importlib.machinery.SourceFileLoader("storage_console_helper", str(repo / "src/cockpit-storage-console-runner")).load_module()
 helper.shutil.which = lambda program, path=None: "/usr/bin/" + program
 assert len(EXECUTED) > 10, EXECUTED
