@@ -40,6 +40,7 @@ jobs:
           grep -Fx "const STORAGE_CONSOLE_VERSION = \"$version\";" src/app.js
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then [[ "$GITHUB_REF_NAME" == "v$version" ]]; fi
           python3 tests/runner.test.py
+          python3 tests/logs.test.py
 
       - name: Run simulated safety tests
         run: |

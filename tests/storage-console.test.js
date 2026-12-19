@@ -123,8 +123,8 @@ const document = {
     querySelector() { return null; },
 };
 const ctx = vm.createContext({ cockpit, document, Node: NodeMock, console, location: { hostname: "test" }, setTimeout, clearTimeout });
-vm.runInContext(fs.readFileSync(path.join(root, "src/nas.js"), "utf8") + "\n" +
-    fs.readFileSync(path.join(root, "src/app.js"), "utf8"), ctx);
+// The page's scripts, in the order index.html loads them.
+vm.runInContext(["src/nas.js", ...["app.js", "pages-system.js", "pages-users.js", "pages-shares.js", "pages-services.js", "boot.js"].map(f => `src/${f}`)].map(f => fs.readFileSync(path.join(root, f), "utf8")).join("\n"), ctx);
 const NAS = vm.runInContext("NAS", ctx);
 const names = expression => Array.from(vm.runInContext(expression, ctx), item => item.name);
 ctx.users = [

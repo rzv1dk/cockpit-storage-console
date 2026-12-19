@@ -3,6 +3,12 @@ Cockpit Plugin for User and Share Management
 
 Storage Console is a [Cockpit](https://cockpit-project.org/) page for running a small NAS: who can sign in, which folders are shared, and how.
 
+## Shared with the other plugins
+
+- **Version and one-click update in the title bar.** Next to the version number, the title bar shows whether it is the newest on GitHub (the latest release, or the main branch when that is newer). When it isn't, **Update to vX.Y.Z** installs it, with the progress in a dialog, then **Reload to finish update**. The check is kept for an hour. One-click updates need [Updates](https://github.com/rzv1dk/cockpit-updates), which installs the collection's installer.
+- **Keep logs.** Every change is recorded, with who made it, in `/var/log/cockpit-storage-console`. On the Logs page, choose how long records are kept (7 days to a year, or forever; 90 days unless changed): older ones are deleted automatically. **Clear logs** deletes them all now and keeps one record saying who cleared them.
+- **Export and import:** the user and shared folder lists, on their pages.
+
 ## Features
 
 - **Overview**: status tiles (users, shared folders, SMB, NFS, storage health), a warning for any storage problem, recent changes and the file services, in the same layout as every plugin in the collection. At the bottom, **Storage Console version** shows the installed version and the newest on GitHub (the latest release, or the main branch if newer); when there is a newer one, **Update now** installs it with the Updates plugin's installer and offers **Reload Cockpit**. Updating needs [Updates](https://github.com/rzv1dk/cockpit-updates) installed.
@@ -30,7 +36,7 @@ Privileged actions run through Cockpit's administrative access. Commands use arg
 
 ## Install
 
-To install or update all five plugins at once (Media Manager, Storage Console, Cloud Sync, Settings and Tailscale), see [Install or update everything](https://github.com/rzv1dk/cockpit-updates#install-or-update-everything). To install only this one:
+To install or update all seven plugins at once (Updates, Network, Scheduled Tasks, Webhooks, Storage Console, Cloud Sync and Media Manager), see [Install or update everything](https://github.com/rzv1dk/cockpit-updates#install-or-update-everything). To install only this one:
 
 ```sh
 curl -fsSL https://github.com/rzv1dk/cockpit-storage-console/releases/latest/download/install.sh | sh

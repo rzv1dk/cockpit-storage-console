@@ -31,7 +31,7 @@ const cockpit={
 class N { constructor(tag){this.tag=tag;this.children=[];this.events={};this.classList={toggle(){}}} append(...xs){this.children.push(...xs)} setAttribute(k,v){this[k]=v} addEventListener(k,v){this.events[k]=v} }
 const document={createElement:t=>new N(t),createElementNS:(_,t)=>new N(t),createTextNode:t=>String(t),addEventListener(){},querySelector(){return null}};
 const ctx=vm.createContext({cockpit,document,Node:N,console,location:{hostname:"test"},setTimeout,clearTimeout});
-vm.runInContext(fs.readFileSync(path.join(root,"src/nas.js"),"utf8")+"\n"+fs.readFileSync(path.join(root,"src/app.js"),"utf8"),ctx);
+vm.runInContext(["src/nas.js",...["app.js", "pages-system.js", "pages-users.js", "pages-shares.js", "pages-services.js", "boot.js"].map(f=>`src/${f}`)].map(f=>fs.readFileSync(path.join(root,f),"utf8")).join("\n"),ctx);
 const NAS=vm.runInContext("NAS",ctx);
 const users=[
     {name:"existing",uid:1001,gid:1001,fullname:"Existing",home:"/home/existing",shell:"/bin/bash",groups:["sudo"],smb:"enabled",password:"NEVER_EXPORT"},

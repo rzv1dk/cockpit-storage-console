@@ -118,8 +118,9 @@ for f in manifest.json index.html app.js nas.js app.css; do
     cp "$SRC/$f" "$STAGE/$f"
 done
 # Files newer releases add (older releases don't have them): the shared kit, the Overview's version
-# check and update (0.4.0), and the root helper (0.5.0).
-for f in cockpit-kit.js cockpit-kit.css plugin-update.js cockpit-storage-console-runner; do
+# check and update (0.4.0), the root helper (0.5.0), and the page split by area (0.8.0).
+for f in cockpit-kit.js cockpit-kit.css cockpit-layout.css plugin-update.js cockpit-storage-console-runner \
+         pages-system.js pages-users.js pages-shares.js pages-services.js boot.js; do
     if [ -f "$SRC/$f" ] && [ ! -L "$SRC/$f" ]; then cp "$SRC/$f" "$STAGE/$f"; fi
 done
 chmod 0755 "$STAGE"; chmod 0644 "$STAGE"/*
