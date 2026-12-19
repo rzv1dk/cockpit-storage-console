@@ -248,9 +248,9 @@ PAGES.nfs = () => {
                         h("td", {}, share ? share.name : h("span", { class: "muted" }, "—")),
                         h("td", {}, h("div", { class: "tags" }, e.rules.map(r => badge(`${r.host} · ${r.rw ? "RW" : "RO"}${r.squash === "no_root_squash" ? " · root" : ""}`, r.rw ? "info" : "")))),
                         h("td", { class: "act" },
-                            share ? iconBtn("edit", "Edit", () => shareModal(share, "nfs")) : null,
-                            iconBtn("trash", "Remove export", () => confirmModal("Remove NFS export", `Stop exporting ${e.path} over NFS?`, "Remove",
-                                async () => { await NAS.saveNfs(n.exports.filter(x => x !== e)); toast("Export removed"); await load("nfs") }), "danger")));
+                            share ? btn("Edit", () => shareModal(share, "nfs")) : null,
+                            btn("Remove", () => confirmModal("Remove NFS export", `Stop exporting ${e.path} over NFS?`, "Remove",
+                                async () => { await NAS.saveNfs(n.exports.filter(x => x !== e)); toast("Export removed"); await load("nfs") }), { kind: "danger" })));
                 }))
             ) : h("div", { class: "empty" }, "No NFS exports yet. Open a shared folder and use its NFS tab.")) : null,
         n && n.ganeshaSystem?.length ? h("div", { class: "panel" },

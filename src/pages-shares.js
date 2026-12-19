@@ -68,11 +68,11 @@ PAGES.shares = () => {
             " to the [global] section of /etc/samba/smb.conf.")),
         h("div", { class: "panel" },
             h("div", { class: "toolbar" },
-                btn("Create shared folder", () => shareModal(), { kind: "primary", ic: "plus" }),
-                btn("Export shares", exportShareList, { ic: "download", disabled: S.admin !== true }),
-                btn("Delete", () => deleteShares(sel), { kind: "danger", ic: "trash", disabled: !sel.length }),
-                btn("Calculate sizes", () => measureSizes(rows.map(s => s.path)), { ic: "refresh", disabled: !rows.some(s => s.path) || rows.every(s => S.sizes[s.path]?.state === "pending") }),
-                h("span", { class: "spacer" }), searchBox("shares", "Search folders")),
+                searchBox("shares", "Search folders"), h("span", { class: "spacer" }),
+                btn("Calculate sizes", () => measureSizes(rows.map(s => s.path)), { disabled: !rows.some(s => s.path) || rows.every(s => S.sizes[s.path]?.state === "pending") }),
+                btn("Export shares", exportShareList, { disabled: S.admin !== true }),
+                btn(sel.length ? `Delete ${sel.length} selected` : "Delete selected", () => deleteShares(sel), { kind: "danger", disabled: !sel.length }),
+                btn("Create shared folder", () => shareModal(), { kind: "primary", ic: "plus" })),
             h("div", { class: "panel-body help" }, "Share export contains paths, access rules and selected Samba settings, not passwords or a complete restorable Samba/NFS configuration. Keep it private."),
             rows.length ? h("table", { class: "grid" },
                 h("thead", {}, h("tr", {}, selHeader("shares", rows.filter(s => s.source === "registry").map(s => s.name)),
@@ -98,11 +98,11 @@ PAGES.shares = () => {
                             exportFor(s.path) ? badge("NFS", "ok") : null,
                             editable ? null : badge("smb.conf"))),
                         h("td", { class: "act" }, [
-                            iconBtn("info", "Show filesystem permissions", () => showFolderPermissions(s)),
+                            btn("Files", () => showFolderPermissions(s), { title: "Show filesystem permissions" }),
                             ...(editable ? [
-                            iconBtn("edit", "Edit", () => shareModal(s)),
-                            iconBtn("lock", "Edit permissions", () => shareModal(s, "perm")),
-                            iconBtn("trash", "Delete", () => deleteShares([s.name]), "danger"),
+                            btn("Edit", () => shareModal(s)),
+                            btn("Permissions", () => shareModal(s, "perm")),
+                            btn("Delete", () => deleteShares([s.name]), { kind: "danger" }),
                             ] : [h("span", { class: "sub", title: "Defined directly in /etc/samba/smb.conf" }, "Read-only")])]));
                 }))
             ) : h("div", { class: "empty" }, S.q.shares ? "No folders match." : "No shared folders yet.")),
@@ -270,7 +270,7 @@ function nfsRules(m, redraw) {
                     h("option", { value: "rw", selected: r.rw ? "" : null }, "Read/Write"))),
                 h("td", {}, selectIn(r, "squash", [["root_squash", "Map root to nobody"], ["no_root_squash", "Allow root"], ["all_squash", "Map everyone to nobody"]])),
                 h("td", { class: "c" }, h("input", { type: "checkbox", checked: r.insecure, "aria-label": "Allow insecure ports (needed by macOS)", onchange: e => r.insecure = e.target.checked })),
-                h("td", { class: "act" }, iconBtn("trash", "Remove client", () => { m.nfs.splice(i, 1); redraw() }, "danger")))))
+                h("td", { class: "act" }, btn("Remove", () => { m.nfs.splice(i, 1); redraw() }, { kind: "danger" })))))
         ) : h("div", { class: "empty" }, "NFS is off for this folder."),
         h("div", { class: "row" }, btn("Add client", () => { m.nfs.push({ host: "", rw: true, squash: "root_squash", insecure: false, extra: [] }); redraw() }, { ic: "plus" })),
     ];

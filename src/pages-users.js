@@ -109,12 +109,12 @@ PAGES.users = () => {
     return [head, adminBanner(), errBanner("ids"),
         h("div", { class: "panel" },
             h("div", { class: "toolbar" },
-                btn("Create user", () => userModal(), { kind: "primary", ic: "plus" }),
-                btn("Export users", exportUserList, { ic: "download", disabled: S.admin !== true }),
-                btn("Import users", () => upload.click(), { ic: "up", disabled: S.admin !== true }),
+                searchBox("users", "Search users"), h("span", { class: "spacer" }),
+                btn("Export users", exportUserList, { disabled: S.admin !== true }),
+                btn("Import users", () => upload.click(), { disabled: S.admin !== true }),
                 upload,
-                btn("Delete", () => deleteUsers(sel), { kind: "danger", ic: "trash", disabled: !sel.length }),
-                h("span", { class: "spacer" }), searchBox("users", "Search users")),
+                btn(sel.length ? `Delete ${sel.length} selected` : "Delete selected", () => deleteUsers(sel), { kind: "danger", disabled: !sel.length }),
+                btn("Create user", () => userModal(), { kind: "primary", ic: "plus" })),
             h("div", { class: "panel-body help" }, "Exports include account names, IDs, home paths and group names, but no passwords. Keep the file private."),
             rows.length ? h("table", { class: "grid" },
                 h("thead", {}, h("tr", {}, selHeader("users", rows.filter(u => u.name !== S.self).map(u => u.name)),
@@ -131,9 +131,9 @@ PAGES.users = () => {
                     h("td", {}, u.shell.endsWith("nologin") || u.shell.endsWith("false") ? "Files only" : "Shell"),
                     h("td", {}, u.smb === "enabled" ? badge("Enabled", "ok") : u.smb === "disabled" ? badge("Disabled", "bad") : badge("No password")),
                     h("td", { class: "act" },
-                        iconBtn("edit", "Edit", () => userModal(u)),
-                        iconBtn("key", "Change password", () => passwordModal(u)),
-                        u.name !== S.self ? iconBtn("trash", "Delete", () => deleteUsers([u.name]), "danger") : null))))
+                        btn("Edit", () => userModal(u)),
+                        btn("Password", () => passwordModal(u)),
+                        u.name !== S.self ? btn("Delete", () => deleteUsers([u.name]), { kind: "danger" }) : null))))
             ) : h("div", { class: "empty" }, S.q.users ? "No users match." : "No users yet.")),
     ];
 };
@@ -281,9 +281,9 @@ PAGES.groups = () => {
     return [head, adminBanner(), errBanner("ids"),
         h("div", { class: "panel" },
             h("div", { class: "toolbar" },
-                btn("Create group", () => groupModal(), { kind: "primary", ic: "plus" }),
-                btn("Delete", () => deleteGroups(sel), { kind: "danger", ic: "trash", disabled: !sel.length }),
-                h("span", { class: "spacer" }), searchBox("groups", "Search groups")),
+                searchBox("groups", "Search groups"), h("span", { class: "spacer" }),
+                btn(sel.length ? `Delete ${sel.length} selected` : "Delete selected", () => deleteGroups(sel), { kind: "danger", disabled: !sel.length }),
+                btn("Create group", () => groupModal(), { kind: "primary", ic: "plus" })),
             h("table", { class: "grid" },
                 h("thead", {}, h("tr", {}, selHeader("groups", rows.filter(g => g.name !== "sudo").map(g => g.name)),
                     h("th", {}, "Group name"), h("th", {}, "GID"), h("th", {}, "Members"), h("th", {}))),
@@ -295,8 +295,8 @@ PAGES.groups = () => {
                     h("td", { class: "mono" }, g.gid),
                     h("td", {}, h("div", { class: "tags" }, g.members.length ? g.members.map(m => badge(m)) : h("span", { class: "muted" }, "—"))),
                     h("td", { class: "act" },
-                        iconBtn("edit", "Edit members", () => groupModal(g)),
-                        g.name !== "sudo" ? iconBtn("trash", "Delete", () => deleteGroups([g.name]), "danger") : null)))))),
+                        btn("Edit", () => groupModal(g)),
+                        g.name !== "sudo" ? btn("Delete", () => deleteGroups([g.name]), { kind: "danger" }) : null)))))),
     ];
 };
 
