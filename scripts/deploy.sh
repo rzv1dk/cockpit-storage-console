@@ -33,9 +33,15 @@ failed=()
 for host in "${HOSTS[@]}"; do
     echo "=== $host"
     if [ "$LOCAL" -eq 1 ]; then
-        remote_dir="/tmp/storage-console-deploy.$$"
-        # shellcheck disable=SC2029  # $remote_dir is chosen here, on purpose
-        if tar -C "$ROOT" -cz install.sh src | ssh "$host" "mkdir -p '$remote_dir' && tar -xz -C '$remote_dir'" &&
+        # A new private folder made by mktemp on the host, so no other user there can put or change files in it.
+        remote_dir=$(ssh "$host" 'mktemp -d /tmp/storage-console-deploy.XXXXXXXX') || { failed+=("$host"); continue; }
+        case "$remote_dir" in
+            /tmp/storage-console-deploy.*[!A-Za-z0-9]*) failed+=("$host"); continue ;;
+            /tmp/storage-console-deploy.?*) ;;
+            *) failed+=("$host"); continue ;;
+        esac
+        # shellcheck disable=SC2029  # $remote_dir was checked above
+        if tar -C "$ROOT" -cz install.sh src | ssh "$host" "tar -xz -C '$remote_dir'" &&
            ssh -t "$host" "sh '$remote_dir/install.sh' ${EXTRA[*]:-}; rc=\$?; rm -rf '$remote_dir'; exit \$rc"; then :
         else failed+=("$host"); fi
     else
