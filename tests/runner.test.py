@@ -94,5 +94,35 @@ with tempfile.TemporaryDirectory() as folder:
     assert (root / "srv/data1/alice").is_dir() and (root / "srv/data1/alice").stat().st_mode & 0o777 == 0o700
     assert helper("make-home", "/srv/data1/alice", "root", "/srv/data1")[0] == 1, "an existing folder isn't taken over"
     assert helper("make-home", "/srv/data1/x/bob", "root", "/srv/data1")[0] == 1
+    # share-folder: made like mkdir -p and given to a group (2770), never through a link another user could change.
+    import grp
+    group = grp.getgrgid(os.getegid()).gr_name
+    assert helper("share-folder", "/srv/shares/team/docs", group) == (0, {"folder": "/srv/shares/team/docs"})
+    docs = root / "srv/shares/team/docs"
+    assert docs.is_dir() and docs.stat().st_mode & 0o7777 == 0o2770 and (root / "srv/shares/team").stat().st_mode & 0o777 == 0o755
+    assert helper("share-folder", "/srv/shares/plain")[0] == 0 and (root / "srv/shares/plain").stat().st_mode & 0o7000 == 0
+    victim = root / "etc/victim"
+    victim.mkdir(mode=0o755)
+    userdir = root / "srv/shares/user"
+    userdir.mkdir()
+    userdir.chmod(0o777)  # a folder another user can write to
+    (userdir / "docs").symlink_to(victim)
+    (userdir / "up").symlink_to(root / "etc")
+    for path in ("/srv/shares/user/docs", "/srv/shares/user/up/victim", "/srv/shares/user/up/new"):
+        rc, err = helper("share-folder", path, group)
+        assert rc == 1 and "link that another user could change" in err, (path, err)
+    assert victim.stat().st_mode & 0o7777 == 0o755 and not (root / "etc/new").exists()
+    for args in (("/srv/shares/../etc/victim", group), ("relative", group), ("/srv/shares/x", "-g"), ("/srv/shares/x", "root:root")):
+        assert helper("share-folder", *args)[0] == 1, args
+    assert victim.stat().st_mode & 0o7777 == 0o755 and not (root / "srv/shares/x").exists()
+    if os.geteuid() == 0:  # a link root made, in a folder only root can change, is followed
+        trusted = root / "srv/trusted"
+        trusted.mkdir(mode=0o755)
+        (trusted / "data").symlink_to("../shares/team")
+        assert helper("share-folder", "/srv/trusted/data/more", group)[0] == 0 and (root / "srv/shares/team/more").stat().st_mode & 0o7777 == 0o2770
+    (root / "srv/data2").mkdir()
+    (root / "srv/data2").chmod(0o777)
+    (root / "srv/data2/link").symlink_to(root / "srv/data1")
+    assert helper("make-home", "/srv/data2/link/carol", "root", "/srv/data2/link")[0] == 1, "make-home doesn't follow a link either"
     assert 'os.path.realpath(sys.argv[0]) == RUNNER else os.environ.get("COCKPIT_STORAGE_CONSOLE_TEST_ROOT"' in runner.read_text()
 print("Storage Console helper: move from /etc/storage-console, settings files, change records, path and command checks, allowed programs, managed files and home folders tests passed.")

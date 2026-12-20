@@ -2,7 +2,7 @@
 # cockpit-storage-console-runner: Storage Console's root helper. Keeps its settings files and change
 # records, and answers the few checks the page used to make with a shell. Installed by the page (and
 # by the installers) as /usr/local/sbin/cockpit-storage-console-runner; changes here are overwritten.
-# version: 2
+# version: 3
 """Commands (JSON on standard output, errors on standard error with exit status 1):
   version | about | migrate
   record                 a change record, as JSON on standard input: {"action", "details", "status", "error"}
@@ -16,21 +16,25 @@
   write-file             write (or, with text null, remove) one of the configuration files Storage Console manages,
                          as JSON on standard input: {"path", "text", "expect"}; expect is the text it must still have
   make-home PATH USER PARENT   make an empty private home folder, without following links
+  share-folder PATH [GROUP]    make a shared folder (and missing parents) if needed and, with GROUP, give it to that
+                               group with mode 2770; never through a link another user could have made or changed
 """
 import contextlib
 import datetime
+import grp
 import json
 import os
 import pwd
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
 import uuid
 from pathlib import Path
 
-VERSION = 2
+VERSION = 3
 RUNNER = "/usr/local/sbin/cockpit-storage-console-runner"
 PREFIX = "" if os.path.realpath(sys.argv[0]) == RUNNER else os.environ.get("COCKPIT_STORAGE_CONSOLE_TEST_ROOT", "")
 P = lambda path: Path(PREFIX + path)  # noqa: E731
@@ -327,13 +331,83 @@ def write_file(request):
     return {"saved": path}
 
 
+DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+GROUP = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
+
+
+def open_folder(path, create=False):
+    """The folder at an absolute path, opened one name at a time without following a link that anyone but root could
+    have made or changed (a link owned by another user, or in a folder others can write to), so a user can't redirect
+    a change made as root. With create, missing folders are made (root's, 0755), like mkdir -p."""
+    if not isinstance(path, str) or not path.startswith("/") or "\0" in path:
+        fail("Give an absolute path.")
+    names = [n for n in path.split("/") if n not in ("", ".")]
+    if ".." in names:
+        fail("The path can't contain '..'.")
+    fd, links = os.open(P("/"), DIRECTORY), 0
+    try:
+        while names:
+            name = names.pop(0)
+            if name == "..":  # only from the target of a link root made
+                step = os.open("..", DIRECTORY, dir_fd=fd)
+                os.close(fd)
+                fd = step
+                continue
+            try:
+                found = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(name, 0o755, dir_fd=fd)
+                found = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISLNK(found.st_mode):
+                here = os.fstat(fd)
+                if found.st_uid != 0 or here.st_uid != 0 or here.st_mode & 0o022:
+                    fail(f"{path} goes through a link that another user could change. Choose the folder's real path.")
+                links += 1
+                if links > 40:
+                    fail(f"{path} goes through too many links.")
+                target = os.readlink(name, dir_fd=fd)
+                names[:0] = [n for n in target.split("/") if n not in ("", ".")]
+                if target.startswith("/"):
+                    step = os.open(P("/"), DIRECTORY)
+                    os.close(fd)
+                    fd = step
+                continue
+            step = os.open(name, DIRECTORY, dir_fd=fd)  # refuses a link swapped in since the check
+            os.close(fd)
+            fd = step
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def share_folder(path, group=None):
+    """A shared folder: made if missing and, with a group, given to that group with mode 2770 (setgid, no access for
+    others), changing the folder itself and never what a link points to."""
+    need_root()
+    if group is not None and not GROUP.fullmatch(group):
+        fail("Invalid group name.")
+    gid = grp.getgrnam(group).gr_gid if group is not None else None
+    fd = open_folder(path, create=True)
+    try:
+        if gid is not None:
+            if not PREFIX:
+                os.fchown(fd, -1, gid)
+            os.fchmod(fd, 0o2770)
+    finally:
+        os.close(fd)
+    return {"folder": path}
+
+
 def make_home(path, name, parent):
     """An empty home folder, 0700 and owned by the account, made without following links."""
     need_root()
     if not path.startswith("/") or os.path.dirname(path) != parent or os.path.realpath(P(parent)) != str(P(parent)):
         fail("The home folder must be directly inside a real folder.")
     user = pwd.getpwnam(name)
-    pfd = os.open(P(parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    pfd = open_folder(parent)
     try:
         os.mkdir(os.path.basename(path), 0o700, dir_fd=pfd)
         fd = os.open(os.path.basename(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=pfd)
@@ -390,6 +464,8 @@ def main(args):
         return write_file(json.loads(sys.stdin.read(2 * 1024 * 1024) or "{}"))
     if len(args) == 4 and args[0] == "make-home":
         return make_home(*args[1:])
+    if len(args) in (2, 3) and args[0] == "share-folder":
+        return share_folder(*args[1:])
     if len(args) == 2 and args[0] == "has-command":
         if not COMMAND.fullmatch(args[1]):
             fail("Invalid command name.")
