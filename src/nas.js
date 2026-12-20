@@ -517,6 +517,8 @@ const NAS = (() => {
         for (const e of list) {
             const path = normPath(e.path);
             if (!e.rules.length) continue;
+            // exportfs reads \ooo in a path as an octal character code, so "\056\056" would export a parent folder.
+            if (path.includes("\\")) fail(`NFS can't export ${path} (backslash in path).`);
             const rules = e.rules.map(r => {
                 if (!HOST_RE.test(r.host)) fail(`Invalid NFS client "${r.host}".`);
                 const opts = [r.rw ? "rw" : "ro", "sync", "no_subtree_check", r.squash, ...(r.insecure ? ["insecure"] : []), ...(r.extra || [])];

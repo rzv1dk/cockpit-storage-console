@@ -298,6 +298,10 @@ const user = { name: "testuser", password: "test", shell: "/usr/sbin/nologin", g
     await NAS.saveShare({ ...share, name: "Plain" }, true, { create: true, group: "" });
     assert(calls.some(c => c.join("|") === "share-folder|/mnt/example"), calls);
     await assert.rejects(NAS.saveShare({ ...share, name: "Bad" }, true, { create: true, group: "-x" }), /Group must start/);
+    // exportfs reads \ooo as an octal character code, so a folder named \056\056 would export its parent.
+    files["/etc/exports.d/storage-console.exports"] = "";
+    await assert.rejects(NAS.saveNfs([{ path: "/srv/data1/x/\\056\\056", rules: [{ host: "*", rw: false }] }]), /backslash/);
+    assert.strictEqual(files["/etc/exports.d/storage-console.exports"], "", "nothing written");
 
     calls = [];
     await NAS.saveBinding("nfs", "restricted", "192.0.2.13");
