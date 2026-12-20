@@ -92,7 +92,8 @@ const cockpit = {
                 return p;
             }
             if (argv[1] === "make-home") { calls.push(["make-home", ...argv.slice(2)]); return Promise.resolve(JSON.stringify({ made: argv[2] })); }
-            const answers = { version: { version: 2 }, migrate: { done: [] }, record: { id: "x" }, "path-exists": { exists: false },
+            if (argv[1] === "share-folder") { calls.push(["share-folder", ...argv.slice(2)]); return Promise.resolve(JSON.stringify({ folder: argv[2] })); }
+            const answers = { version: { version: 3 }, migrate: { done: [] }, record: { id: "x" }, "path-exists": { exists: false },
                 "has-command": { found: true }, "write-setting": { saved: argv[2] } };
             if (answers[argv[1]]) {
                 const p = Promise.resolve(JSON.stringify(answers[argv[1]]));
@@ -287,6 +288,16 @@ const user = { name: "testuser", password: "test", shell: "/usr/sbin/nologin", g
     calls = [];
     await NAS.saveShare({ ...share, params: { "server smb encrypt": "desired" }, smbEncryption: "desired" }, false);
     assert(!calls.some(c => c[4] === "server smb encrypt"));
+    // A new share's folder is made and given to its group by the helper, which never follows a link a user could
+    // change; never with mkdir, chgrp or chmod as root, which follow links.
+    calls = [];
+    await NAS.saveShare({ ...share, name: "Team" }, true, { create: true, group: "family" });
+    assert(calls.some(c => c.join("|") === "share-folder|/mnt/example|family"), calls);
+    assert(!calls.some(c => ["mkdir", "chgrp", "chmod"].includes(c[0])), calls);
+    calls = [];
+    await NAS.saveShare({ ...share, name: "Plain" }, true, { create: true, group: "" });
+    assert(calls.some(c => c.join("|") === "share-folder|/mnt/example"), calls);
+    await assert.rejects(NAS.saveShare({ ...share, name: "Bad" }, true, { create: true, group: "-x" }), /Group must start/);
 
     calls = [];
     await NAS.saveBinding("nfs", "restricted", "192.0.2.13");

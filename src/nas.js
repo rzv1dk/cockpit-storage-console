@@ -42,7 +42,7 @@ const NAS = (() => {
     /* The root helper (cockpit-storage-console-runner): settings files, change records and a few checks.
        It ships beside this file and is installed as root when missing or out of date. */
     const RUNNER = "/usr/local/sbin/cockpit-storage-console-runner";
-    const RUNNER_VERSION = 2;
+    const RUNNER_VERSION = 3;
     const helper = async (args, opts = {}) => JSON.parse(await run([RUNNER, ...args], opts));
     let helperReady = null;
     function ensureHelper() {
@@ -437,12 +437,10 @@ const NAS = (() => {
         }
 
         if (folder && folder.create) {
-            await run(["mkdir", "-p", "--", path]);
-            if (folder.group) {
-                checkName(folder.group, "Group");
-                await run(["chgrp", "--", folder.group, path]);
-                await run(["chmod", "2770", "--", path]);
-            }
+            // Made, and given to the group, by the root helper without following a link another user could change.
+            if (folder.group) checkName(folder.group, "Group");
+            await ensureHelper();
+            await helper(["share-folder", path, ...(folder.group ? [folder.group] : [])]);
         } else {
             await run(["test", "-d", path]).catch(() => fail(`Folder ${path} does not exist or cannot be read.`));
         }
