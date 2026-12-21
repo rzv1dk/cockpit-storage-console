@@ -93,7 +93,7 @@ const cockpit = {
             }
             if (argv[1] === "make-home") { calls.push(["make-home", ...argv.slice(2)]); return Promise.resolve(JSON.stringify({ made: argv[2] })); }
             if (argv[1] === "share-folder") { calls.push(["share-folder", ...argv.slice(2)]); return Promise.resolve(JSON.stringify({ folder: argv[2] })); }
-            const answers = { version: { version: 7 }, migrate: { done: [] }, record: { id: "x" }, "path-exists": { exists: false },
+            const answers = { version: { version: 10 }, migrate: { done: [] }, record: { id: "x" }, "path-exists": { exists: false },
                 "has-command": { found: true }, "write-setting": { saved: argv[2] } };
             if (answers[argv[1]]) {
                 const p = Promise.resolve(JSON.stringify(answers[argv[1]]));
@@ -125,7 +125,7 @@ const document = {
 };
 const ctx = vm.createContext({ cockpit, document, Node: NodeMock, console, location: { hostname: "test" }, setTimeout, clearTimeout });
 // The page's scripts, in the order index.html loads them.
-vm.runInContext(["src/nas.js", ...["app.js", "pages-system.js", "pages-users.js", "pages-shares.js", "pages-services.js", "boot.js"].map(f => `src/${f}`)].map(f => fs.readFileSync(path.join(root, f), "utf8")).join("\n"), ctx);
+vm.runInContext(["src/nas.js", ...["app.js", "pages-system.js", "pages-users.js", "pages-shares.js", "pages-services.js", "pages-domain.js", "boot.js"].map(f => `src/${f}`)].map(f => fs.readFileSync(path.join(root, f), "utf8")).join("\n"), ctx);
 const NAS = vm.runInContext("NAS", ctx);
 const names = expression => Array.from(vm.runInContext(expression, ctx), item => item.name);
 ctx.users = [

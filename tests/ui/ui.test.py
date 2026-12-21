@@ -78,17 +78,52 @@ window.baseStub = (argv, input) => {
     if (cmd === "curl") return argv[argv.length - 1].includes("api.github.com") ? JSON.stringify({tag_name: "v0.1.0"}) : "9.9.9\n";
     if (cmd === "test" && a2 === "/usr/local/sbin/cockpit-plugins-update") return "";
     if (cmd === "/usr/local/sbin/cockpit-storage-console-runner") {
-        if (a1 === "version") return JSON.stringify({version: 7});
+        if (a1 === "version") return JSON.stringify({version: 10});
         if (a1 === "directory-setup") {
             const action = JSON.parse(input).action;
-            if (action === "status") return JSON.stringify({installed: false, role: "standalone server", hostname: "nas"});
-            if (action === "health") return JSON.stringify({configured: false});
+            if (action === "status") return JSON.stringify(window.stubDC ? {installed: true, role: "active directory domain controller", hostname: "nas"}
+                : {installed: false, role: "standalone server", hostname: "nas"});
+            if (action === "health") return JSON.stringify(window.stubDC ? {configured: true, role: "active directory domain controller", realm: "LAB.EXAMPLE.TEST", running: true, partitions: 0, peers: 0, failures: 0, pending: 0}
+                : {configured: false});
+            if (action === "checks") return JSON.stringify({checks: [
+                {id: "service", label: "Domain controller service", state: "ok", detail: "samba-ad-dc is running"},
+                {id: "sysvol", label: "SYSVOL permissions", state: "warn", detail: "Wrong permissions on policy files"}]});
             throw new Error(`Unexpected directory setup action: ${action}`);
+        }
+        if (["directory-dns", "directory-gpo", "directory-dc"].includes(a1) && window.stubDC) {
+            const request = JSON.parse(input);
+            (window.directoryCalls = window.directoryCalls || []).push({command: a1, ...request});
+            const answers = {
+                "directory-dns": {zones: {zones: [{name: "lab.example.test", reverse: false}, {name: "_msdcs.lab.example.test", reverse: false}], realm: "lab.example.test"},
+                    records: {names: [{name: "@", children: 0, records: [{type: "A", data: "192.0.2.13", ttl: 900}]},
+                                      {name: "nas", children: 0, records: [{type: "A", data: "192.0.2.20", ttl: 900}]}]}},
+                "directory-gpo": {list: {policies: [
+                    {guid: "{31B2F340-016D-11D2-945F-00C04FB984F9}", name: "Default Domain Policy", builtin: true, links: [{container: "DC=lab,DC=example,DC=test", label: "Whole domain"}], drives: []},
+                    {guid: "{11111111-2222-3333-4444-555555555555}", name: "Office drives", builtin: false, links: [{container: "OU=Staff,DC=lab,DC=example,DC=test", label: "Staff"}],
+                     drives: [{letter: "S:", path: "\\\\nas\\Shared", label: "Shared"}]}]}},
+                "directory-dc": {"sync-status": {self: "NAS", roles: {pdc: "DC2", schema: "NAS"}, missingAliases: ["DC2"], sysvol: {missing: [], extra: []},
+                        controllers: [{name: "NAS", dns: "nas.lab.example.test", site: "Default-First-Site-Name", self: true},
+                                      {name: "DC2", dns: "dc2.lab.example.test", site: "Default-First-Site-Name", self: false}],
+                        peers: [{name: "DC2", dns: "dc2.lab.example.test", address: "", resolves: false, offset: null}],
+                        partitions: 1, failures: 1, pending: 0,
+                        neighbors: [{peer: "DC2", partition: "DC=lab,DC=example,DC=test", lastSuccess: "", failures: 3, message: "WERR_FILE_NOT_FOUND",
+                                     hint: "This controller can't find the other one in DNS."}], outbound: []},
+                    backups: {backups: [{name: "samba-backup-lab.example.test-2026-12-20.tar.bz2", size: 1708465, at: 1797800000}], settings: {}}},
+            };
+            return JSON.stringify(answers[a1][request.action] || {ok: true});
+        }
+        if (a1 === "directory" && window.stubDC) {
+            const request = JSON.parse(input);
+            (window.directoryCalls = window.directoryCalls || []).push(request);
+            if (request.action === "password-policy") return JSON.stringify({complexity: "on", historyLength: 24, minLength: 7, minAge: 1, maxAge: 42, lockoutDuration: 30, lockoutThreshold: 0, lockoutReset: 30});
+            if (request.action === "list") return JSON.stringify(window.stubDirectory);
+            if (request.action === "profile") return JSON.stringify({givenName: "Ada", sn: "Lab", displayName: "Ada Lab", mail: "", description: ""});
+            return JSON.stringify({ok: true});
         }
         if (a1 === "write-file") return JSON.stringify({saved: "file"});
         if (a1 === "make-home") return JSON.stringify({made: a2});
         if (a1 === "migrate") return JSON.stringify({done: []});
-        if (a1 === "record") { (window.records = window.records || []).push(argv); return JSON.stringify({id: "20261215T100000Z-0a1b2c3d"}); }
+        if (a1 === "record") { (window.records = window.records || []).push(JSON.parse(input).action); return JSON.stringify({id: "20261215T100000Z-0a1b2c3d"}); }
         if (a1 === "logs") return JSON.stringify({timezone: "Etc/UTC", hours: 168, entries: [
             {at: Math.floor(Date.now() / 1000) - 600, title: "created user alice", user: "tester", status: "ok", ref: "20261215T100000Z-0a1b2c3d"},
             {at: Math.floor(Date.now() / 1000) - 900, title: "deleted shared folder Old", user: "tester", status: "failed", error: "no such share", ref: "20261215T095500Z-0a1b2c3e"}]});
@@ -96,7 +131,7 @@ window.baseStub = (argv, input) => {
         if (a1 === "about") return JSON.stringify({version: 3, notify: true});
         if (a1 === "path-exists") return JSON.stringify({exists: false});
         if (a1 === "has-command") return JSON.stringify({found: true});
-        if (a1 === "write-setting") return JSON.stringify({saved: a2});
+        if (a1 === "write-setting") { (window.settingsWritten = window.settingsWritten || []).push([a2, input]); return JSON.stringify({saved: a2}); }
     }
     if (cmd === "/usr/local/sbin/cockpit-plugins-update") return "== storage-console\n  installing 9.9.9\n";
     if (cmd === "getent" && a1 === "passwd" && (argv.length === 2 || a2 === "-s")) return [
@@ -111,12 +146,13 @@ window.baseStub = (argv, input) => {
     if (cmd === "pdbedit") return "alice:1001:Alice Example\n";
     if (cmd === "systemctl" && a1 === "show") return "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n";
     if (cmd === "systemd-detect-virt") return "lxc\n";
+    if (cmd === "findmnt" && argv.includes("-rn")) return "/srv/data1 zfs tank/data1 4000000000000 2500000000000\n/srv/data2 zfs tank/data2 2000000000000 500000000000\n/srv/backup\\x20disk ext4 /dev/sdc1 1000000000000 900000000000\n/proc proc proc 0 0\n";
     if (cmd === "findmnt") return "zfs\n";
     if (cmd === "realpath") return argv.at(-1) + "\n";
     if (cmd === "ls" && a2 === "/sys/class/net") return "lo\neth0\n";
     if (cmd === "ip" && a1 === "-j") return JSON.stringify([{ ifname: "lo" },
         { ifname: "eth0", addr_info: [{ family: "inet", local: "192.0.2.13", prefixlen: 24 }] }]);
-    if (cmd === "testparm") return "";
+    if (cmd === "testparm") return window.stubDC && argv.includes("--parameter-name=server role") ? "active directory domain controller\n" : "";
     if (cmd === "python3" && argv.includes("-c")) return JSON.stringify(window.stubChassis || null);
     if (cmd === "test" && a1 === "-x") return { fail: "missing", status: 1 };
     if (cmd === "command" || cmd === "sh") return "";
@@ -166,11 +202,173 @@ def run(page, base, chassis):
             page.keyboard.press("Escape")
         if name == "users":
             page.wait_for_selector("text=alice", timeout=10000)
+        if name == "settings" and not chassis:
+            row = page.locator("tr", has_text="/srv/data2")
+            row.locator("text=Mounted (zfs)").wait_for(timeout=10000)
+            assert row.locator("text=tank/data2").count() == 1, row.inner_text()
+            page.click("button:has-text('Add data mount')")
+            page.wait_for_selector(".modal select", timeout=5000)
+            options = page.locator(".modal select").first.inner_text()
+            assert "/srv/backup disk — ext4" in options and "/proc" not in options and "/srv/data1" not in options, options
+            page.click(".modal button:text-is('Add')")
+            page.wait_for_selector(".modal", state="detached", timeout=5000)
+            written = page.evaluate("window.settingsWritten")[-1]
+            assert written[0] == "data-mounts" and "/srv/backup disk | ext4" in written[1] and "/srv/data2 | zfs" in written[1], written
         if name == "shares":
             page.wait_for_selector("text=Media", timeout=10000)
         bad = page.locator(".banner.bad").all_inner_texts()
         assert not bad, f"{name}: error banner {bad}"
         EXECUTED.extend(page.evaluate("window.execCommands"))
+
+
+DIRECTORY = {
+    "domain": "LAB", "realm": "LAB.EXAMPLE.TEST", "base": "DC=lab,DC=example,DC=test",
+    "settings": {"unixIds": True, "idStart": 10000, "homeBase": "/srv/data1/homes", "homeShare": "homes", "homeDrive": "H:", "autoHome": False,
+                 "backupFolder": "/srv/data1/ad-backups", "backupKeep": 14, "backupSchedule": "daily", "backupTime": "02:30", "backupWeekday": 0, "alerts": False},
+    "ous": [{"dn": "OU=Domain Controllers,DC=lab,DC=example,DC=test", "name": "Domain Controllers", "label": "Domain Controllers", "description": "",
+             "ou": "DC=lab,DC=example,DC=test", "ouLabel": ""},
+            {"dn": "OU=Staff,DC=lab,DC=example,DC=test", "name": "Staff", "label": "Staff", "description": "People", "ou": "DC=lab,DC=example,DC=test", "ouLabel": ""}],
+    "computers": [{"name": "NAS", "account": "NAS$", "dns": "nas.lab.example.test", "os": "Samba", "enabled": True, "controller": True, "lastLogon": 1797800000,
+                   "builtin": True, "ou": "OU=Domain Controllers,DC=lab,DC=example,DC=test", "ouLabel": "Domain Controllers"},
+                  {"name": "FRONTDESK", "account": "FRONTDESK$", "dns": "frontdesk.lab.example.test", "os": "Windows 11 Pro", "enabled": True, "controller": False,
+                   "lastLogon": 1797800000, "builtin": False, "ou": "OU=Staff,DC=lab,DC=example,DC=test", "ouLabel": "Staff"}],
+    "users": [
+        {"name": "Administrator", "fullname": "", "builtin": True, "enabled": True, "locked": False, "primaryGroup": "Domain Users",
+         "groups": ["Domain Admins", "Domain Users"], "ou": "CN=Users,DC=lab,DC=example,DC=test", "ouLabel": "Users", "uid": "", "gid": "",
+         "lastLogon": 1797800000, "passwordSet": 1797000000, "passwordExpires": None, "expires": None},
+        {"name": "ada", "fullname": "Ada Lab", "builtin": False, "enabled": True, "locked": True, "primaryGroup": "Domain Users",
+         "groups": ["Domain Users", "Media Team"], "ou": "OU=Staff,DC=lab,DC=example,DC=test", "ouLabel": "Staff", "uid": "10001", "gid": "10000",
+         "shell": "/bin/bash", "unixHome": "/srv/data1/homes/ada", "lastLogon": None, "passwordSet": 1797000000, "passwordExpires": 1800000000, "expires": None,
+         "homeDirectory": "", "homeDrive": ""},
+    ],
+    "groups": [
+        {"name": "Domain Admins", "builtin": True, "description": "", "members": ["Administrator"], "primaryOf": [], "scope": "Global", "security": True, "ou": "CN=Users,DC=lab,DC=example,DC=test", "ouLabel": "Users", "memberGroups": []},
+        {"name": "Domain Users", "builtin": True, "description": "", "members": ["Administrator", "ada"], "primaryOf": ["Administrator", "ada"], "scope": "Global", "security": True, "ou": "CN=Users,DC=lab,DC=example,DC=test", "ouLabel": "Users", "memberGroups": []},
+        {"name": "Media Team", "builtin": False, "description": "Media library", "members": ["ada"], "primaryOf": [], "scope": "Universal", "security": True, "ou": "OU=Staff,DC=lab,DC=example,DC=test", "ouLabel": "Staff", "memberGroups": []},
+    ],
+}
+
+
+def run_domain(page, base):
+    """A domain controller: domain accounts sit beside local ones and behave like them."""
+    calls, records = [], []
+
+    def collect():
+        page.wait_for_timeout(300)  # change records are written after the change
+        calls.extend(page.evaluate("window.directoryCalls || []"))
+        records.extend(page.evaluate("window.records || []"))
+    files = dict(FILES)
+    page.add_init_script(f"window.stubFiles = {json.dumps(files)};\nwindow.stubDC = true;\n"
+                         f"window.stubDirectory = {json.dumps(DIRECTORY)};\n" + SERVER)
+    page.goto(f"{base}?load=dc#/users")
+    page.wait_for_selector("text=LAB\\ada", timeout=10000)
+    shots(page, "users-domain")
+    row = page.locator("tr", has_text="LAB\\ada")
+    assert row.locator("text=Media Team").count() == 1 and row.locator("text=Ada Lab").count() == 1
+    assert row.locator("button").all_inner_texts() == ["Edit", "Password", "Delete"], row.locator("button").all_inner_texts()
+    admin = page.locator("tr", has_text="LAB\\Administrator")
+    assert admin.locator("button").all_inner_texts() == ["Edit", "Password"] and admin.locator("input[type=checkbox]").is_disabled()
+    # Users count in the sidebar includes domain accounts (2 local + 2 domain).
+    assert page.locator(".sidebar a.active .count").inner_text() == "4", page.locator(".sidebar a.active .count").inner_text()
+    row.locator("button:text-is('Edit')").click()
+    page.click(".modal .tabs button:text-is('Account')")
+    page.wait_for_selector(".modal >> text=Allow sign-in to the domain", timeout=5000)
+    page.locator(".modal label.check", has_text="Allow sign-in").locator("input").uncheck()
+    page.click(".modal button:text-is('Save')")
+    page.wait_for_selector(".modal", state="detached", timeout=5000)
+    row.locator("button:text-is('Delete')").click()
+    page.click(".modal button:text-is('Delete')")
+    page.wait_for_selector(".modal", state="detached", timeout=5000)
+    collect()
+    page.goto(f"{base}?load=dc2#/groups")
+    page.wait_for_selector("text=LAB\\Media Team", timeout=10000)
+    shots(page, "groups-domain")
+    team = page.locator("tr", has_text="LAB\\Media Team")
+    assert team.locator("button").all_inner_texts() == ["Members", "Delete"]
+    assert page.locator("tr", has_text="LAB\\Domain Admins").locator("button").all_inner_texts() == ["Members"]
+    team.locator("button:text-is('Members')").click()
+    page.locator(".modal label.check", has_text="Administrator").locator("input").check()
+    page.click(".modal button:text-is('Save')")
+    page.wait_for_selector(".modal", state="detached", timeout=5000)
+    collect()
+    page.goto(f"{base}?load=dc3#/settings")
+    page.wait_for_selector(".panel-title:has-text('Active Directory') >> text=Domain controller", timeout=10000)
+    shots(page, "settings-domain")
+    page.goto(f"{base}?load=dc4#/overview")
+    page.wait_for_selector("text=Domain controller · no replication peers reported", timeout=10000)
+    # The Active Directory section: every page opens, and an action on each is recorded.
+    assert page.locator(".sidebar .sec:text-is('Active Directory')").count() == 1
+    page.goto(f"{base}?load=dc5#/domain")
+    page.wait_for_selector("text=Fix SYSVOL permissions", timeout=10000)
+    page.wait_for_selector("text=Doesn't resolve", timeout=10000)
+    page.wait_for_selector("text=replication DNS alias of DC2 is missing", timeout=10000)
+    page.wait_for_selector("text=Copy SYSVOL from DC2", timeout=10000)
+    page.click("button:text-is('Re-register DNS records')")
+    page.wait_for_timeout(300)
+    page.locator("tr", has_text="dc2.lab.example.test").locator("button:text-is('Replicate now')").click()
+    page.wait_for_timeout(300)
+    page.wait_for_selector("text=samba-backup-lab.example.test-2026-12-20.tar.bz2", timeout=10000)
+    shots(page, "domain")
+    page.click("button:text-is('Back up now')")
+    page.wait_for_timeout(300)
+    collect()
+    page.goto(f"{base}?load=dc6#/ous")
+    page.wait_for_selector("td >> text=Staff", timeout=10000)
+    shots(page, "ous")
+    page.click("button:has-text('Create organisational unit')")
+    page.fill(".modal input[type=text]", "Sales")
+    page.click(".modal button:text-is('Create')")
+    page.wait_for_selector(".modal", state="detached", timeout=5000)
+    collect()
+    page.goto(f"{base}?load=dc7#/computers")
+    page.wait_for_selector("text=FRONTDESK", timeout=10000)
+    shots(page, "computers")
+    assert page.locator("tr", has_text="FRONTDESK").locator("button").all_inner_texts() == ["Edit", "Reset", "Delete"]
+    assert page.locator("tr", has_text="nas.lab.example.test").locator("button").count() == 0
+    page.goto(f"{base}?load=dc8#/dns")
+    page.wait_for_selector("td >> text=192.0.2.20", timeout=10000)
+    shots(page, "dns")
+    page.click("button:has-text('Add record')")
+    page.locator(".modal input[type=text]").first.fill("printer")
+    page.locator(".modal input[type=text]").nth(1).fill("192.0.2.40")
+    page.click(".modal button:text-is('Add')")
+    page.wait_for_selector(".modal", state="detached", timeout=5000)
+    collect()
+    page.goto(f"{base}?load=dc9#/policies")
+    page.wait_for_selector("text=Office drives", timeout=10000)
+    page.wait_for_selector("text=Lock out after", timeout=10000)
+    shots(page, "policies")
+    page.locator("tr", has_text="Office drives").locator("button:text-is('Edit')").click()
+    page.click(".modal .tabs button:text-is('Drive maps')")
+    page.locator(".modal input[placeholder]").first.fill("\\\\nas\\Media")
+    page.click(".modal button:text-is('Add drive')")
+    page.wait_for_timeout(300)
+    page.keyboard.press("Escape")
+    collect()
+    page.goto(f"{base}?load=dc10#/users")
+    page.wait_for_selector("text=Locked out", timeout=10000)
+    page.locator("tr", has_text="LAB\\ada").locator("button:text-is('Edit')").click()
+    page.click(".modal .tabs button:text-is('Account')")
+    page.click(".modal button:text-is('Unlock')")
+    page.wait_for_timeout(300)
+    page.keyboard.press("Escape")
+    collect()
+    update = next(c for c in calls if c["action"] == "update-user")
+    assert update["name"] == "ada" and update["enabled"] is False and update["groups"] == ["Media Team"], update
+    assert {"action": "delete-user", "name": "ada"} in calls, calls
+    members = next(c for c in calls if c["action"] == "set-members")
+    assert members["name"] == "Media Team" and sorted(members["members"]) == ["Administrator", "ada"], members
+    for command, action in (("directory-dc", "backup"), ("directory-dns", "add-record"), ("directory-gpo", "add-drive"),
+                            ("directory-dc", "dns-register"), ("directory-dc", "replicate")):
+        assert any(c.get("command") == command and c["action"] == action for c in calls), (command, action, calls)
+    assert any(c["action"] == "create-ou" and c["name"] == "Sales" for c in calls), calls
+    assert any(c["action"] == "unlock" and c["name"] == "ada" for c in calls), calls
+    for title in ("changed domain user ada", "deleted domain user ada", "changed the members of domain group Media Team",
+                  "backed up the Active Directory domain", "created organisational unit Sales", "added DNS record printer A in lab.example.test",
+                  "added a drive map to group policy Office drives", "unlocked domain user ada",
+                  "re-registered this controller's DNS records", "replicated now from DC2"):
+        assert title in records, (title, records)
+    assert not page.locator(".banner.bad").all_inner_texts()
 
 
 EXECUTED = []
@@ -201,6 +399,11 @@ with tempfile.TemporaryDirectory() as folder:
             page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
             run(page, base, chassis)
             page.close()
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        page.on("pageerror", lambda e: errors.append(f"{e}"))
+        page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+        run_domain(page, base)
+        page.close()
         locked = browser.new_page(viewport={"width": 1280, "height": 900})
         locked.add_init_script("window.limitedAccess = true;")
         locked.goto(f"{base}?load=locked#/users")
@@ -219,4 +422,4 @@ helper.shutil.which = lambda program, path=None: "/usr/bin/" + program
 assert len(EXECUTED) > 10, EXECUTED
 for argv in EXECUTED:
     helper.check_argv(argv)
-print("All ten pages rendered without script errors; Logs shows change records; the Overview's version check and update work; the chassis illustration is hidden without a chassis file and drawn with one.")
+print("All ten pages rendered without script errors; Logs shows change records; the Overview's version check and update work; the chassis illustration is hidden without a chassis file and drawn with one; on a domain controller, domain users and groups have the same columns, actions and change records as local ones.")

@@ -171,7 +171,7 @@ function permMatrix(m, redraw) {
     return [
         h("div", { class: "perm-filter" },
             selectIn(f, "type", [["all", "Users and groups"], ["User", "Users"], ["Group", "Groups"]], redraw),
-            selectIn(f, "source", [["all", "All accounts"], ["Local Accounts", "Local Accounts"], ["Active Directory", "Active Directory"]], redraw),
+            selectIn(f, "source", [["all", "All accounts"], ["Local Accounts", "Local"], ["Active Directory", "Domain"]], redraw),
             h("div", { class: "search" }, icon("search"),
                 h("input", { type: "search", placeholder: "Filter", value: f.q, "data-fk": "permq", oninput: e => { f.q = e.target.value; redraw(); const el = document.querySelector('[data-fk="permq"]'); el?.focus(); el?.setSelectionRange(f.q.length, f.q.length) } }))),
         m._directoryError ? helpText(`Could not list Active Directory accounts: ${m._directoryError}`) : null,
@@ -184,7 +184,7 @@ function permMatrix(m, redraw) {
                         h("input", { type: "radio", name: "everyone", checked: m.everyone === "none", onchange: () => { m.everyone = "none"; redraw() } }), "No access"))),
                 shown.map(p => h("tr", {},
                     h("td", {}, h("span", { class: "name" }, p.label), p.sub ? h("span", { class: "muted" }, "  ", p.sub) : null),
-                    h("td", {}, p.type), h("td", {}, p.source), cell(p, "ro"), cell(p, "rw"), cell(p, "deny")))))),
+                    h("td", {}, p.type), h("td", {}, p.source === "Active Directory" ? badge("Domain", "info") : badge("Local")), cell(p, "ro"), cell(p, "rw"), cell(p, "deny")))))),
         h("div", { class: "checks" },
             h("p", { class: "help" }, "Deny always wins. Read/Write beats Read only. The account must be able to authenticate to Samba, and Linux folder permissions must also allow access. On an AD domain controller, local accounts do not have SMB sign-in."),
             checkIn(m, "guest", "Allow guest access (no password) – uses the “Everyone else” level")),

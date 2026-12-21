@@ -2,7 +2,7 @@
 # cockpit-storage-console-runner: Storage Console's root helper. Keeps its settings files and change
 # records, and answers the few checks the page used to make with a shell. Installed by the page (and
 # by the installers) as /usr/local/sbin/cockpit-storage-console-runner; changes here are overwritten.
-# version: 7
+# version: 10
 """Commands (JSON on standard output, errors on standard error with exit status 1):
   version | about | migrate
   record                 a change record, as JSON on standard input: {"action", "details", "status", "error"}
@@ -18,8 +18,23 @@
   make-home PATH USER PARENT   make an empty private home folder, without following links
   share-folder PATH [GROUP]    make a shared folder (and missing parents) if needed and, with GROUP, give it to that
                                group with mode 2770; never through a link another user could have made or changed
-  directory                    manage accounts on the local Samba AD DC; request as JSON on standard input
-  directory-setup              inspect, install or provision Samba AD; request as JSON on standard input
+  directory                    accounts on the local Samba AD DC; request as JSON on standard input (list, csv-users,
+                               profile, update-profile, create-user, import-user, password, update-user, enable, disable,
+                               unlock, make-home, delete-user, create-group, update-group, set-members, members,
+                               delete-group, create-ou, update-ou, delete-ou, move, create-computer, enable-computer,
+                               disable-computer, reset-computer, delete-computer, password-policy, assign-unix-ids)
+  directory-setup              Samba AD roles; request as JSON on standard input (status, health, checks, install,
+                               uninstall, provision, join-dc, join-member, leave)
+  directory-dns                the domain's DNS (zones, records, create-zone, delete-zone, add-record, update-record,
+                               delete-record)
+  directory-gpo                Group Policy (list, create, rename, delete, link, unlink, add-drive, remove-drive, backup)
+  directory-dc                 controllers and their care (controllers, backup, backups, delete-backup, restore,
+                               fix-sysvol, demote, remove-domain, settings, get-settings) and replication repair
+                               (sync-status, replicate, push, kcc, dns-register, dbcheck-fix, sysvol-sync, fsmo-transfer,
+                               fsmo-seize, remove-dead)
+  directory-check              run by cockpit-storage-console-ad-check.timer: alerts through cockpit-notify
+  directory-backup             run by cockpit-storage-console-ad-backup.timer: an offline backup of the domain
+  users-csv                    parse a user CSV (username, groups, uid, full_name, home) from standard input
 """
 import contextlib
 import csv
@@ -42,7 +57,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = 7
+VERSION = 10
 RUNNER = "/usr/local/sbin/cockpit-storage-console-runner"
 PREFIX = "" if os.path.realpath(sys.argv[0]) == RUNNER else os.environ.get("COCKPIT_STORAGE_CONSOLE_TEST_ROOT", "")
 P = lambda path: Path(PREFIX + path)  # noqa: E731
@@ -440,8 +455,11 @@ AD_ENV = {"PATH": SAFE_PATH, "LC_ALL": "C.UTF-8", "HOME": "/root",
 
 
 def ad_command(argv, text="", timeout=30, check=True):
-    result = subprocess.run(argv, input=text, capture_output=True, text=True,
-                            env=AD_ENV, timeout=timeout, start_new_session=True)
+    try:
+        result = subprocess.run(argv, input=text, capture_output=True, text=True,
+                                env=AD_ENV, timeout=timeout, start_new_session=True)
+    except FileNotFoundError:
+        result = subprocess.CompletedProcess(argv, 127, "", f"{argv[0]} is not installed.")
     if check and result.returncode:
         fail(result.stderr.strip() or "Samba could not complete the operation.")
     return result
@@ -460,6 +478,42 @@ def ad_role():
     return ad_command(["testparm", "-s", "--parameter-name=server role"]).stdout.strip()
 
 
+DC_ROLE, MEMBER_ROLE = "active directory domain controller", "member server"
+HOSTNAME_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+SAMBA_CONF = Path("/etc/samba/smb.conf")
+PREVIOUS_CONF = SAMBA_CONF.with_name("smb.conf.storage-console-previous")
+
+
+def ad_secret_env(password):
+    """Samba's tools read the account password from PASSWD, so it's never in a process's arguments."""
+    return {**AD_ENV, "PASSWD": password}
+
+
+def ad_with_password(argv, password, timeout=600):
+    result = subprocess.run(argv, capture_output=True, text=True, env=ad_secret_env(password), timeout=timeout,
+                            start_new_session=True)
+    if result.returncode:
+        message = (result.stderr.strip() or result.stdout.strip() or "Samba could not complete the operation.")
+        fail(message.replace(password, "********")[-2000:])
+    return result
+
+
+def ad_admin(request):
+    user = request.get("adminUser") or "Administrator"
+    if not isinstance(user, str) or not re.fullmatch(r"[^\\/@:,\s][^\\/@:,]{0,63}", user):
+        fail("Enter the domain administrator's account name.")
+    return user, ad_password({"password": request.get("adminPassword")})
+
+
+def unit_active(unit):
+    return ad_command(["systemctl", "is-active", unit], check=False).returncode == 0
+
+
+def dc_running():
+    """samba-ad-dc running, as a unit or (in a container without systemd) as a process."""
+    return unit_active("samba-ad-dc") or ad_command(["pgrep", "-x", "samba"], check=False).returncode == 0
+
+
 def directory_setup(request):
     need_root()
     action = request["action"]
@@ -467,35 +521,31 @@ def directory_setup(request):
     installed = pkg == "install ok installed"
     role = ad_role()
     if action == "status":
-        return {"installed": installed, "role": role, "hostname": socket.gethostname().split(".")[0]}
-    if action == "health":
-        if role == "active directory domain controller":
-            unit = "samba-ad-dc"
-        elif role == "member server":
-            unit = "winbind"
-        else:
-            return {"configured": False}
-        status = {"configured": True, "role": role,
-                  "realm": ad_command(["testparm", "-s", "--parameter-name=realm"]).stdout.strip(),
-                  "running": ad_command(["systemctl", "is-active", unit], check=False).returncode == 0}
-        if not status["running"]:
-            return status
-        if unit == "winbind":
-            status["trusted"] = ad_command(["net", "ads", "testjoin"], check=False).returncode == 0
-            return status
-        report = ad_command(["samba-tool", "drs", "showrepl", "127.0.0.1", "--json"], check=False)
-        if report.returncode:
-            status["replicationError"] = True
-        else:
-            neighbors = [item for item in json.loads(report.stdout)["repsFrom"] if not item.get("is deleted")]
-            status.update(partitions=len(neighbors), peers=len({item["DSA objectGUID"] for item in neighbors}),
-                          failures=sum(item["consecutive failures"] > 0 for item in neighbors),
-                          pending=sum(item["last success"] == "NTTIME(0)" for item in neighbors))
+        status = {"installed": installed, "role": role, "hostname": socket.gethostname().split(".")[0]}
+        if role == MEMBER_ROLE:
+            status.update(realm=testparm("realm"), workgroup=testparm("workgroup"),
+                          trusted=ad_command(["net", "ads", "testjoin"], check=False).returncode == 0)
         return status
+    if action == "health":
+        return directory_health()
+    if action == "checks":
+        return {"checks": directory_checks()}
+    if action == "leave":
+        if role != MEMBER_ROLE:
+            fail("This server isn't a member of a domain.")
+        user, password = ad_admin(request)
+        ad_with_password(["net", "ads", "leave", "-U", user], password, timeout=120)
+        set_global_options({"security": "user", "realm": None, "workgroup": "WORKGROUP", "idmap config * : backend": None,
+                            "idmap config * : range": None, f"idmap config {testparm('workgroup')} : backend": None,
+                            f"idmap config {testparm('workgroup')} : range": None, "winbind enum users": None,
+                            "winbind enum groups": None, "winbind use default domain": None})
+        ad_command(["systemctl", "disable", "--now", "winbind"], check=False)
+        ad_command(["systemctl", "restart", "smbd"], check=False)
+        return {"ok": True}
     if role not in ("", "standalone server"):
         if action == "uninstall":
             fail("This server has an Active Directory role. Demote the controller or leave the domain before uninstalling.")
-        fail("This system already has a domain role. Setup only creates a new domain on a standalone server.")
+        fail("This system already has a domain role. Setup works on a standalone server.")
     with open("/run/storage-console-ad-setup.lock", "a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -506,10 +556,12 @@ def directory_setup(request):
                 ad_command(["apt-get", "-q", "-y", "-o", "DPkg::Lock::Timeout=120",
                             "-o", "Dpkg::Options::=--force-confold", "install", "samba-ad-dc"], timeout=900)
             return {"ok": True}
-        if action == "uninstall" and installed and ad_role() in ("", "standalone server"):
+        if action == "uninstall":
+            if not installed:
+                fail("The Samba AD package is not installed.")
             if request.get("confirm") is not True:
                 fail("Confirm removal of the Samba AD package.")
-            if ad_command(["systemctl", "is-active", "samba-ad-dc"], check=False).returncode == 0:
+            if unit_active("samba-ad-dc"):
                 fail("Stop and demote the running domain controller before uninstalling.")
             args = ["apt-get", "-q", "-y", "-o", "DPkg::Lock::Timeout=120", "remove", "samba-ad-dc"]
             plan = ad_command([*args[:1], "-s", *args[1:]]).stdout.splitlines()
@@ -517,30 +569,69 @@ def directory_setup(request):
                 fail("APT would remove other packages too. Review the removal in a terminal.")
             ad_command(args, timeout=900)
             return {"ok": True}
-        if action == "provision" and installed and ad_role() == "standalone server":
-            return provision_directory(request)
-        fail("Install the Samba AD DC package first, and use a standalone server for provisioning.")
+        if action == "join-member":
+            return join_member(request)
+        if action in ("provision", "join-dc"):
+            if not installed:
+                fail("Install the Samba AD DC package first.")
+            return provision_directory(request, join=action == "join-dc")
+        fail("Unknown Active Directory setup action.")
 
 
-def provision_directory(request):
-    if request.get("confirm") is not True:
-        fail("Confirm that this server will host a new domain.")
-    realm = request["realm"].lower()
-    domain = request["domain"].upper()
-    host = socket.gethostname().split(".")[0]
-    label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-    if len(realm) > 200 or not re.fullmatch(rf"{label}(?:\.{label})+", realm):
+def testparm(name, section=None):
+    argv = ["testparm", "-s", f"--parameter-name={name}"]
+    if section:
+        argv.append(f"--section-name={section}")
+    return ad_command(argv, check=False).stdout.strip()
+
+
+def domain_names(request):
+    realm = str(request.get("realm", "")).lower()
+    domain = str(request.get("domain", "")).upper()
+    if len(realm) > 200 or not re.fullmatch(rf"{HOSTNAME_LABEL}(?:\.{HOSTNAME_LABEL})+", realm):
         fail("Enter a DNS domain such as lab.example.test.")
-    if not re.fullmatch(r"[A-Z][A-Z0-9-]{0,14}", domain) or not re.fullmatch(label, host.lower()) or len(host) > 15:
-        fail("Use a short domain name starting with a letter and a hostname of at most 15 characters.")
-    address = ipaddress.IPv4Address(request["address"])
-    forwarder = ipaddress.IPv4Address(request["forwarder"])
-    if any(ip.is_loopback or ip.is_unspecified or ip.is_multicast for ip in (address, forwarder)) or address == forwarder:
-        fail("Enter a LAN address and a different upstream DNS server.")
+    if not re.fullmatch(r"[A-Z][A-Z0-9-]{0,14}", domain):
+        fail("Use a short domain name of up to 15 letters, digits and dashes, starting with a letter.")
+    host = socket.gethostname().split(".")[0]
+    if not re.fullmatch(HOSTNAME_LABEL, host.lower()) or len(host) > 15:
+        fail("This server's hostname must be at most 15 letters, digits and dashes.")
+    return realm, domain, host
+
+
+def static_address(value):
+    address = ipaddress.IPv4Address(value)
+    if address.is_loopback or address.is_unspecified or address.is_multicast:
+        fail("Enter this server's LAN address.")
     ips = json.loads(ad_command(["ip", "-j", "-4", "address", "show", "scope", "global"]).stdout)
     if not any(info["local"] == str(address) and not info.get("dynamic") and info.get("valid_life_time") == 4294967295
                for interface in ips for info in interface["addr_info"]):
         fail("Configure a static IPv4 address on this server first.")
+    return address
+
+
+def fresh_standalone():
+    shares = ad_command(["testparm", "-s"]).stdout
+    if re.search(r"^\[(?!global\]|homes\]|printers\]|print\$\]).+\]$", shares, re.M | re.I):
+        fail("Existing Samba shares were found. Set up the domain on a fresh server.")
+    if ad_command(["pdbedit", "-L"]).stdout.strip():
+        fail("Existing Samba accounts were found. Set up the domain on a fresh server.")
+
+
+def provision_directory(request, join=False):
+    """A new domain (provision) or another controller for an existing one (join-dc), set up in a new folder and
+    switched to only once it works; the previous smb.conf is kept and put back if the controller doesn't start."""
+    if request.get("confirm") is not True:
+        fail("Confirm that this server will become a domain controller.")
+    realm, domain, host = domain_names(request)
+    address = static_address(request["address"])
+    forwarder = ipaddress.IPv4Address(request["forwarder"])
+    if forwarder.is_loopback or forwarder.is_unspecified or forwarder.is_multicast or address == forwarder:
+        fail("Enter an upstream DNS server other than this server.")
+    if join:
+        existing = ipaddress.IPv4Address(request["server"])
+        user, password = ad_admin(request)
+    else:
+        password = ad_password(request)
     with socket.socket() as probe:
         try:
             probe.bind((str(address), 53))
@@ -550,13 +641,8 @@ def provision_directory(request):
         mappings = [list(map(int, line.split())) for line in Path(path).read_text().splitlines()]
         if not any(start <= 3000000 and start + count >= 3008000 for start, _, count in mappings):
             fail("This container cannot map Samba's SYSVOL IDs (3000000–3007999). Configure its UID/GID mappings on the host first.")
-    shares = ad_command(["testparm", "-s"]).stdout
-    if re.search(r"^\[(?!global\]|homes\]|printers\]|print\$\]).+\]$", shares, re.M | re.I):
-        fail("Existing Samba shares were found. Set up the domain on a fresh server.")
-    if ad_command(["pdbedit", "-L"]).stdout.strip():
-        fail("Existing Samba accounts were found. Set up the domain on a fresh server.")
+    fresh_standalone()
 
-    password = ad_password(request)
     base = Path(tempfile.mkdtemp(prefix="storage-console-ad-", dir="/var/lib"))
     base.chmod(0o755)  # SYSVOL needs directory traversal; Samba protects its private database.
     candidate = base / "etc" / "smb.conf"
@@ -569,6 +655,7 @@ def provision_directory(request):
     interfaces = 127.0.0.1 {address}
     bind interfaces only = yes
     dns forwarder = {forwarder}
+    idmap_ldb:use rfc2307 = yes
     private dir = {base}/private
     state directory = {base}/state
     cache directory = {base}/cache
@@ -586,164 +673,1563 @@ def provision_directory(request):
     read only = no
 """)
     options = [f"--configfile={candidate}", "--color=never"]
-    ad_command(["samba-tool", "domain", "provision", f"--realm={realm.upper()}",
-                f"--domain={domain}", "--server-role=dc", "--dns-backend=SAMBA_INTERNAL",
-                f"--host-name={host}", f"--host-ip={address}", f"--targetdir={base}", *options], timeout=180)
-    ad_command(["samba-tool", "user", "setpassword", "Administrator", *options], text=f"{password}\n{password}\n")
-    ad_command(["samba-tool", "ntacl", "sysvolcheck", *options])
-    config = Path("/etc/samba/smb.conf")
-    backup = base / "smb.conf.previous"
-    shutil.copy2(config, backup)
-    units = ["smbd", "nmbd", "winbind"]
-    active = [unit for unit in units if ad_command(["systemctl", "is-active", unit], check=False).returncode == 0]
-    temporary = config.with_name("smb.conf.storage-console-new")
+    try:
+        if join:
+            ad_with_password(["samba-tool", "domain", "join", realm.upper(), "DC", "-U", user, f"--server={existing}",
+                              "--dns-backend=SAMBA_INTERNAL", f"--targetdir={base}", *options], password, timeout=900)
+        else:
+            ad_command(["samba-tool", "domain", "provision", f"--realm={realm.upper()}", "--use-rfc2307",
+                        f"--domain={domain}", "--server-role=dc", "--dns-backend=SAMBA_INTERNAL",
+                        f"--host-name={host}", f"--host-ip={address}", f"--targetdir={base}", *options], timeout=180)
+            ad_command(["samba-tool", "user", "setpassword", "Administrator", *options], text=f"{password}\n{password}\n")
+        ad_command(["samba-tool", "ntacl", "sysvolcheck", *options], check=not join)
+        activate_samba(candidate, ["smbd", "nmbd", "winbind"], "samba-ad-dc", [(address, 53), (address, 389)])
+    except BaseException:
+        # Nothing uses the new folder once the previous configuration is back.
+        shutil.rmtree(base, ignore_errors=True)
+        raise
+    return {"ok": True, "realm": realm, "address": str(address)}
+
+
+def activate_samba(config_text_source, stop, start, ports):
+    """Stop the units in stop, put config_text_source in place as smb.conf (keeping the previous one), start the unit
+    start and wait for its ports; if anything fails, put everything back as it was."""
+    shutil.copy2(SAMBA_CONF, PREVIOUS_CONF)
+    active = [unit for unit in stop if unit_active(unit)]
+    temporary = SAMBA_CONF.with_name("smb.conf.storage-console-new")
     try:
         if active:
             ad_command(["systemctl", "stop", *active])
-        shutil.copy2(candidate, temporary)
-        temporary.replace(config)
-        ad_command(["systemctl", "start", "samba-ad-dc"])
-        for port in (53, 389):
-            for _ in range(30):
+        shutil.copy2(config_text_source, temporary)
+        temporary.replace(SAMBA_CONF)
+        ad_command(["systemctl", "unmask", start], check=False)
+        ad_command(["systemctl", "start", start])
+        for address, port in ports:
+            for _ in range(60):
                 try:
                     with socket.create_connection((str(address), port), timeout=1):
                         break
                 except OSError:
                     time.sleep(0.25)
             else:
-                fail(f"The new domain controller did not listen on TCP port {port}.")
-        ad_command(["systemctl", "enable", "samba-ad-dc"])
+                fail(f"Samba did not listen on TCP port {port}.")
+        ad_command(["systemctl", "enable", start])
+        for unit in stop:
+            if unit != start:
+                ad_command(["systemctl", "disable", unit], check=False)
     except (OSError, ValueError, subprocess.SubprocessError):
-        ad_command(["systemctl", "stop", "samba-ad-dc"], check=False)
-        shutil.copy2(backup, temporary)
-        temporary.replace(config)
+        ad_command(["systemctl", "stop", start], check=False)
+        shutil.copy2(PREVIOUS_CONF, temporary)
+        temporary.replace(SAMBA_CONF)
         if active:
             ad_command(["systemctl", "start", *active])
         raise
-    return {"ok": True, "realm": realm, "address": str(address)}
 
 
-def directory_profile(action, username, request):
-    import ldb
+def set_global_options(values):
+    """Set (or, with None, remove) options in smb.conf's [global] section, replacing the file in one step."""
+    for key, value in values.items():
+        if not re.fullmatch(r"[a-z0-9_: *-]{1,64}", key, re.I) or (value is not None and re.search(r"[\r\n\0]", str(value))):
+            fail("Invalid Samba option.")
+    lines = SAMBA_CONF.read_text().splitlines()
+    out, section, done = [], None, set()
+    norm = lambda k: re.sub(r"\s+", " ", k.strip().lower())  # noqa: E731
+    wanted = {norm(k): (k, v) for k, v in values.items()}
+    for line in lines:
+        header = re.fullmatch(r"\s*\[(.+)\]\s*", line)
+        if header:
+            if section == "global":
+                out += [f"    {k} = {v}" for n, (k, v) in wanted.items() if n not in done and v is not None]
+                done.update(wanted)
+            section = header[1].strip().lower()
+            out.append(line)
+            continue
+        match = re.fullmatch(r"\s*([^=;#]+?)\s*=.*", line)
+        if section == "global" and match and norm(match[1]) in wanted:
+            key, value = wanted[norm(match[1])]
+            done.add(norm(match[1]))
+            if value is not None:
+                out.append(f"    {key} = {value}")
+            continue
+        out.append(line)
+    if section == "global":
+        out += [f"    {k} = {v}" for n, (k, v) in wanted.items() if n not in done and v is not None]
+    if not any(re.fullmatch(r"\s*\[global\]\s*", line, re.I) for line in lines):
+        out = ["[global]", *[f"    {k} = {v}" for k, v in values.items() if v is not None], *out]
+    temporary = SAMBA_CONF.with_name("smb.conf.storage-console-new")
+    temporary.write_text("\n".join(out) + "\n")
+    os.chmod(temporary, SAMBA_CONF.stat().st_mode & 0o777)
+    if ad_command(["testparm", "-s", str(temporary)], check=False).returncode:
+        temporary.unlink()
+        fail("Samba rejected the new configuration; nothing was changed.")
+    shutil.copy2(SAMBA_CONF, PREVIOUS_CONF)
+    temporary.replace(SAMBA_CONF)
+
+
+def join_member(request):
+    """Join this standalone file server to an existing domain as a member, so domain accounts can use its shares."""
+    if request.get("confirm") is not True:
+        fail("Confirm that this server will join the domain.")
+    realm, domain, _ = domain_names(request)
+    server = ipaddress.IPv4Address(request["server"])
+    user, password = ad_admin(request)
+    for package, command in (("winbind", "winbindd"), ("libnss-winbind", None), ("krb5-user", "kinit")):
+        if command and not shutil.which(command, path=SAFE_PATH):
+            ad_command(["apt-get", "-q", "-y", "-o", "DPkg::Lock::Timeout=120", "install", package, "libnss-winbind"],
+                       timeout=900)
+    set_global_options({"security": "ADS", "realm": realm.upper(), "workgroup": domain,
+                        "idmap config * : backend": "tdb", "idmap config * : range": "3000-7999",
+                        f"idmap config {domain} : backend": "rid", f"idmap config {domain} : range": "10000-999999",
+                        "winbind use default domain": "no", "winbind enum users": "yes", "winbind enum groups": "yes"})
+    try:
+        ad_with_password(["net", "ads", "join", "-U", user, "-S", str(server)], password, timeout=180)
+    except ValueError:
+        shutil.copy2(PREVIOUS_CONF, SAMBA_CONF)
+        raise
+    nsswitch = Path("/etc/nsswitch.conf")
+    text = nsswitch.read_text()
+    text = "\n".join(line + " winbind" if re.match(r"(passwd|group):", line) and "winbind" not in line else line
+                     for line in text.split("\n"))
+    temporary = nsswitch.with_name("nsswitch.conf.storage-console-new")
+    temporary.write_text(text)
+    temporary.replace(nsswitch)
+    ad_command(["systemctl", "enable", "--now", "winbind"], check=False)
+    ad_command(["systemctl", "restart", "smbd"], check=False)
+    return {"ok": True, "realm": realm}
+
+
+def nt_to_unix(value):
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        return None
+    if value <= 0 or value >= 0x7FFFFFFFFFFFFFFF:
+        return None
+    return int(value / 10_000_000 - 11644473600)
+
+
+def unix_to_nt(seconds):
+    return int((seconds + 11644473600) * 10_000_000)
+
+
+def directory_health():
+    role = ad_role()
+    if role == DC_ROLE:
+        unit = "samba-ad-dc"
+    elif role == MEMBER_ROLE:
+        unit = "winbind"
+    else:
+        return {"configured": False}
+    status = {"configured": True, "role": role, "realm": testparm("realm"),
+              "running": dc_running() if unit == "samba-ad-dc" else unit_active(unit)}
+    if not status["running"]:
+        return status
+    if unit == "winbind":
+        status["trusted"] = ad_command(["net", "ads", "testjoin"], check=False).returncode == 0
+        return status
+    status.update(replication_status())
+    return status
+
+
+def replication_links(items):
+    out = []
+    for item in items:
+        if item.get("is deleted"):
+            continue
+        peer = item.get("DSA", "").split("\\")[-1] or re.sub(r"^CN=NTDS Settings,CN=([^,]+),.*$", r"\1", item.get("NTDS DN", ""))
+        never = item.get("last success") == "NTTIME(0)"
+        out.append({"partition": item.get("NC dn", ""), "peer": peer, "lastSuccess": "" if never else item.get("last success", ""),
+                    "lastAttempt": "" if item.get("last attempt time") == "NTTIME(0)" else item.get("last attempt time", ""),
+                    "message": item.get("last attempt message", ""), "failures": item.get("consecutive failures", 0),
+                    "pending": never and item.get("last attempt message") != "was successful"})
+    return out
+
+
+def replication_status():
+    report = ad_command(["samba-tool", "drs", "showrepl", "127.0.0.1", "--json", "-P"], check=False)
+    if report.returncode:
+        return {"replicationError": True, "neighbors": [], "outbound": []}
+    data = json.loads(report.stdout)
+    inbound, outbound = replication_links(data.get("repsFrom", [])), replication_links(data.get("repsTo", []))
+    return {"partitions": len(inbound), "peers": len({link["peer"] for link in inbound}),
+            "failures": sum(link["failures"] > 0 for link in inbound), "pending": sum(link["pending"] for link in inbound),
+            "neighbors": inbound, "outbound": outbound}
+
+
+def directory_checks():
+    """The domain controller's health checks, each ok, warn or bad with a short explanation."""
+    checks = []
+
+    def add(key, label, state, detail):
+        checks.append({"id": key, "label": label, "state": state, "detail": detail})
+
+    if ad_role() != DC_ROLE:
+        return checks
+    running = dc_running()
+    add("service", "Domain controller service", "ok" if running else "bad",
+        "samba-ad-dc is running" if running else "samba-ad-dc is not running")
+    virt = ad_command(["systemd-detect-virt", "-c"], check=False).stdout.strip()
+    synced = ad_command(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], check=False).stdout.strip()
+    if virt and virt != "none":
+        add("time", "Time", "ok", f"Kept by the host ({virt} container); Kerberos needs clocks within 5 minutes.")
+    else:
+        add("time", "Time", "ok" if synced == "yes" else "warn",
+            "Synchronised" if synced == "yes" else "The clock isn't synchronised; Kerberos sign-ins fail beyond 5 minutes' difference.")
+    db = ad_command(["samba-tool", "dbcheck", "--cross-ncs"], check=False, timeout=300)
+    errors = re.search(r"Checked \d+ objects \((\d+) errors\)", db.stdout + db.stderr)
+    add("database", "Directory database", "ok" if errors and errors[1] == "0" else "bad",
+        f"{errors[1]} errors found; run samba-tool dbcheck --cross-ncs --fix in a terminal" if errors and errors[1] != "0"
+        else "No errors" if errors else (db.stderr.strip() or "The check didn't run")[-300:])
+    sysvol = ad_command(["samba-tool", "ntacl", "sysvolcheck"], check=False, timeout=120)
+    add("sysvol", "SYSVOL permissions", "ok" if sysvol.returncode == 0 else "warn",
+        "Correct" if sysvol.returncode == 0 else "Wrong permissions on policy files: use Fix SYSVOL permissions")
+    if running:
+        realm = testparm("realm").lower()
+        missing = [name for name in ("_ldap._tcp", "_kerberos._tcp", "_kerberos._udp", "_gc._tcp")
+                   if ad_command(["samba-tool", "dns", "query", "127.0.0.1", realm, name, "SRV", "-P"], check=False).returncode]
+        add("dns", "DNS records", "ok" if not missing else "bad",
+            "The domain's service records are in place" if not missing else f"Missing: {', '.join(missing)}. Restart the domain controller to register them.")
+        repl = replication_status()
+        if repl.get("replicationError"):
+            add("replication", "Replication", "warn", "Samba didn't return the replication status")
+        elif not repl["partitions"]:
+            add("replication", "Replication", "ok", "Only domain controller; nothing to replicate")
+        else:
+            add("replication", "Replication", "bad" if repl["failures"] else "warn" if repl["pending"] else "ok",
+                f"{repl['partitions']} partitions from {repl['peers']} controller(s): {repl['failures']} failing, {repl['pending']} not yet replicated")
+    cert = Path(testparm("private dir")) / "tls" / "cert.pem"
+    if cert.is_file():
+        end = ad_command(["openssl", "x509", "-enddate", "-noout", "-in", str(cert)], check=False).stdout.strip()
+        try:
+            expires = datetime.datetime.strptime(end.split("=", 1)[1], "%b %d %H:%M:%S %Y %Z").replace(tzinfo=datetime.timezone.utc)
+            days = (expires - datetime.datetime.now(datetime.timezone.utc)).days
+            add("certificate", "LDAPS certificate", "ok" if days > 30 else "warn" if days > 0 else "bad",
+                f"Expires {expires:%-d %b %Y} ({days} days)")
+        except (IndexError, ValueError):
+            add("certificate", "LDAPS certificate", "warn", "Its expiry date couldn't be read")
+    else:
+        add("certificate", "LDAPS certificate", "warn", "No certificate yet; Samba makes one when it starts")
+    try:
+        db = samdb()
+        import ldb
+        locked = db.search(base=db.domain_dn(), scope=ldb.SCOPE_SUBTREE, expression="(&(objectClass=user)(lockoutTime>=1))",
+                           attrs=["sAMAccountName", "msDS-User-Account-Control-Computed"])
+        names = [str(row["sAMAccountName"][0]) for row in locked
+                 if int(str(row.get("msDS-User-Account-Control-Computed", [0])[0])) & 0x10]
+        add("lockouts", "Locked accounts", "warn" if names else "ok", ", ".join(sorted(names)[:20]) if names else "None")
+    except Exception as error:  # noqa: BLE001 - shown as a failed check
+        add("lockouts", "Locked accounts", "warn", str(error)[:300])
+    return checks
+
+
+def samdb():
+    """The local domain database, opened as the system (root only)."""
     from samba.auth import system_session
     from samba.param import LoadParm
     from samba.samdb import SamDB
-
-    fields = ("givenName", "sn", "displayName", "mail", "description")
     lp = LoadParm()
     lp.load_default()
-    db = SamDB(lp=lp, session_info=system_session())
-    try:
-        rows = db.search(base=db.domain_dn(), scope=ldb.SCOPE_SUBTREE,
-                         expression=f"(&(objectCategory=person)(objectClass=user)(sAMAccountName={ldb.binary_encode(username)}))",
-                         attrs=list(fields))
+    return SamDB(lp=lp, session_info=system_session())
+
+
+UF_ACCOUNTDISABLE, UF_NORMAL_ACCOUNT, UF_WORKSTATION, UF_SERVER = 0x2, 0x200, 0x1000, 0x2000
+UF_LOCKOUT = 0x10
+PROFILE_FIELDS = ("givenName", "sn", "displayName", "mail", "description")
+UNIX_FIELDS = ("uidNumber", "gidNumber", "loginShell", "unixHomeDirectory")
+GROUP_SCOPES = {0x1: "Builtin", 0x2: "Global", 0x4: "Domain", 0x8: "Universal"}
+SHELLS = ("/bin/bash", "/bin/sh", "/usr/bin/zsh", "/usr/sbin/nologin", "/bin/false")
+
+
+def first(row, key, default=""):
+    return str(row[key][0]) if key in row else default
+
+
+def ou_label(dn, base):
+    """A container's path as people read it: Staff/Sales for OU=Sales,OU=Staff,<domain>."""
+    rest = str(dn)[:-len(str(base))].rstrip(",") if str(dn).lower().endswith(str(base).lower()) else str(dn)
+    parts = [part.split("=", 1)[1] for part in re.split(r"(?<!\\),", rest) if "=" in part]
+    return "/".join(reversed(parts))
+
+
+def directory_snapshot(db):
+    """Users, groups, computers and organisational units with their memberships, from one search. Memberships are
+    direct ones plus the primary group, as samba-tool group listmembers shows them."""
+    import ldb
+    from samba.dcerpc import security
+    from samba.ndr import ndr_unpack
+
+    base = db.domain_dn()
+    rows = db.search(base=base, scope=ldb.SCOPE_SUBTREE, expression="(|(sAMAccountName=*)(objectClass=organizationalUnit))",
+                     attrs=["objectClass", "sAMAccountName", "displayName", "userAccountControl", "primaryGroupID",
+                            "objectSid", "member", "isCriticalSystemObject", "description", "groupType", "lastLogonTimestamp",
+                            "pwdLastSet", "accountExpires", "msDS-User-Account-Control-Computed",
+                            "msDS-UserPasswordExpiryTimeComputed", "operatingSystem", "operatingSystemVersion",
+                            "dNSHostName", "homeDirectory", "homeDrive", "name", "ou", *UNIX_FIELDS])
+    names = {str(row.dn).casefold(): first(row, "sAMAccountName") for row in rows}
+    users, groups, computers, ous, rid_group = [], {}, [], [], {}
+    for row in rows:
+        classes = {str(value).casefold() for value in (row["objectClass"] if "objectClass" in row else [])}
+        parent = str(row.dn.parent())
+        place = {"ou": parent, "ouLabel": ou_label(parent, base)}
+        if "organizationalunit" in classes:
+            ous.append({"dn": str(row.dn), "name": first(row, "ou") or first(row, "name"), "label": ou_label(row.dn, base),
+                        "description": first(row, "description"), **place})
+            continue
+        name = first(row, "sAMAccountName")
+        builtin = first(row, "isCriticalSystemObject").upper() == "TRUE"
+        unix = {key: first(row, key) for key in UNIX_FIELDS if key in row}
+        if "group" in classes:
+            sid = str(ndr_unpack(security.dom_sid, row["objectSid"][0]))
+            kind = int(first(row, "groupType", "0")) & 0xFFFFFFFF
+            members = sorted({names.get(str(member).casefold(), "") for member in (row["member"] if "member" in row else [])} - {""},
+                             key=str.casefold)
+            groups[name] = {"name": name, "builtin": builtin, "description": first(row, "description"), "members": members,
+                            "scope": next((label for bit, label in GROUP_SCOPES.items() if kind & bit), "Global"),
+                            "security": bool(kind & 0x80000000), "gid": unix.get("gidNumber", ""), **place}
+            rid_group[sid.rsplit("-", 1)[1]] = name
+        elif "computer" in classes:
+            flags = int(first(row, "userAccountControl", "0"))
+            computers.append({"name": name.rstrip("$"), "account": name, "dns": first(row, "dNSHostName"),
+                              "os": " ".join(filter(None, [first(row, "operatingSystem"), first(row, "operatingSystemVersion")])),
+                              "enabled": not flags & UF_ACCOUNTDISABLE, "controller": bool(flags & UF_SERVER),
+                              "lastLogon": nt_to_unix(first(row, "lastLogonTimestamp", "0")), "builtin": builtin, **place})
+        elif "user" in classes:
+            flags = int(first(row, "userAccountControl", "0"))
+            if not flags & UF_NORMAL_ACCOUNT:
+                continue
+            computed = int(first(row, "msDS-User-Account-Control-Computed", "0"))
+            users.append({"name": name, "fullname": first(row, "displayName"), "builtin": builtin,
+                          "enabled": not flags & UF_ACCOUNTDISABLE, "locked": bool(computed & UF_LOCKOUT),
+                          "primary": first(row, "primaryGroupID"), "description": first(row, "description"),
+                          "lastLogon": nt_to_unix(first(row, "lastLogonTimestamp", "0")),
+                          "passwordSet": nt_to_unix(first(row, "pwdLastSet", "0")),
+                          "passwordExpires": nt_to_unix(first(row, "msDS-UserPasswordExpiryTimeComputed", "0")),
+                          "expires": nt_to_unix(first(row, "accountExpires", "0")),
+                          "uid": unix.get("uidNumber", ""), "gid": unix.get("gidNumber", ""),
+                          "shell": unix.get("loginShell", ""), "unixHome": unix.get("unixHomeDirectory", ""),
+                          "homeDirectory": first(row, "homeDirectory"), "homeDrive": first(row, "homeDrive"), **place})
+    for user in users:
+        primary = rid_group.get(user.pop("primary"), "")
+        member_of = [group["name"] for group in groups.values() if user["name"] in group["members"]]
+        if primary and primary not in member_of:
+            member_of.append(primary)
+            groups[primary]["members"] = sorted({*groups[primary]["members"], user["name"]}, key=str.casefold)
+            groups[primary].setdefault("primaryOf", []).append(user["name"])
+        user["groups"] = sorted(member_of, key=str.casefold)
+        user["primaryGroup"] = primary
+    group_names = {name.casefold() for name in groups}
+    for group in groups.values():
+        group.setdefault("primaryOf", [])
+        group["memberGroups"] = [member for member in group["members"] if member.casefold() in group_names]
+    users.sort(key=lambda user: user["name"].casefold())
+    computers.sort(key=lambda computer: computer["name"].casefold())
+    ous.sort(key=lambda ou: ou["label"].casefold())
+    return users, sorted(groups.values(), key=lambda group: group["name"].casefold()), computers, ous
+
+
+def directory_profile(db, action, username, request):
+    import ldb
+
+    rows = db.search(base=db.domain_dn(), scope=ldb.SCOPE_SUBTREE,
+                     expression=f"(&(objectCategory=person)(objectClass=user)(sAMAccountName={ldb.binary_encode(username)}))",
+                     attrs=list(PROFILE_FIELDS))
+    if len(rows) != 1:
+        fail("Active Directory user not found.")
+    row = rows[0]
+    if action == "profile":
+        return {key: str(row[key][0]) if key in row else "" for key in PROFILE_FIELDS}
+    set_attributes(db, row.dn, {key: request[key] for key in PROFILE_FIELDS if key in request}, row)
+    return {"ok": True}
+
+
+def set_attributes(db, dn, values, current=None):
+    """Replace (or, when empty, remove) single-line attributes of one object."""
+    import ldb
+    if current is None:
+        current = db.search(base=dn, scope=ldb.SCOPE_BASE, attrs=list(values))[0]
+    changes = ldb.Message(dn)
+    for key, value in values.items():
+        value = "" if value is None else str(value) if isinstance(value, int) and not isinstance(value, bool) else value
+        if not isinstance(value, str) or len(value) > 256 or re.search(r"[\x00-\x1f\x7f]", value):
+            fail("Enter single-line values of at most 256 characters.")
+        if value:
+            changes[key] = ldb.MessageElement(value, ldb.FLAG_MOD_REPLACE, key)
+        elif key in current:
+            changes[key] = ldb.MessageElement([], ldb.FLAG_MOD_DELETE, key)
+    if len(changes):
+        db.modify(changes)
+
+
+def directory_names(request, key, limit=1000):
+    values = request.get(key, [])
+    if not isinstance(values, list) or len(values) > limit:
+        fail("Invalid account list.")
+    return list(dict.fromkeys(name_from_value(value) for value in values))
+
+
+def expiry_value(value):
+    """An account expiry: "" for never, or a date (YYYY-MM-DD); the account stops working at the end of that day."""
+    if value in ("", None):
+        return "9223372036854775807"
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        fail("Enter the expiry as a date.")
+    day = datetime.datetime.strptime(value, "%Y-%m-%d") + datetime.timedelta(days=1)
+    return str(unix_to_nt(time.mktime(day.timetuple())))
+
+
+def directory_accounts(request):
+    need_root()
+    if ad_role() != DC_ROLE:
+        fail("Active Directory account management requires a Samba domain controller.")
+
+    def samba(*args, text=""):
+        return ad_command(["samba-tool", *args, "--color=never"], text).stdout.strip()
+
+    def name(key):
+        return name_from_value(request[key])
+
+    import ldb
+    db = samdb()
+    base = db.domain_dn()
+    users, groups, computers, ous = directory_snapshot(db)
+    user_names = {user["name"].casefold(): user for user in users}
+    group_names = {group["name"].casefold(): group for group in groups}
+    computer_names = {computer["name"].casefold(): computer for computer in computers}
+    settings = directory_settings()
+
+    def existing_user(value):
+        user = user_names.get(value.casefold())
+        if not user:
+            fail(f"Active Directory user {value} not found.")
+        return user
+
+    def existing_group(value):
+        group = group_names.get(value.casefold())
+        if not group:
+            fail(f"Active Directory group {value} not found.")
+        return group
+
+    def existing_computer(value):
+        computer = computer_names.get(value.rstrip("$").casefold())
+        if not computer:
+            fail(f"Computer {value} not found.")
+        return computer
+
+    def container(value):
+        """An OU (or the default container) given by its DN, which must be in this domain."""
+        if value in ("", None):
+            return None
+        known = {ou["dn"].casefold(): ou["dn"] for ou in ous}
+        known.update({f"CN=Users,{base}".casefold(): f"CN=Users,{base}", f"CN=Computers,{base}".casefold(): f"CN=Computers,{base}"})
+        if not isinstance(value, str) or value.casefold() not in known:
+            fail("Choose an existing organisational unit.")
+        return known[value.casefold()]
+
+    def move(dn, target):
+        target = container(target)
+        if target and str(ldb.Dn(db, str(dn)).parent()).casefold() != target.casefold():
+            rdn = str(dn).split(",", 1)[0]
+            db.rename(ldb.Dn(db, str(dn)), ldb.Dn(db, f"{rdn},{target}"))
+
+    def dn_of(account):
+        rows = db.search(base=base, scope=ldb.SCOPE_SUBTREE, expression=f"(sAMAccountName={ldb.binary_encode(account)})", attrs=[])
         if len(rows) != 1:
-            fail("Active Directory user not found.")
-        row = rows[0]
-        if action == "profile":
-            return {key: str(row[key][0]) if key in row else "" for key in fields}
-        changes = ldb.Message(row.dn)
-        for key in fields:
-            value = request[key]
-            if not isinstance(value, str) or len(value) > 256 or re.search(r"[\x00-\x1f\x7f]", value):
-                fail("Enter single-line profile fields of at most 256 characters.")
-            if value:
-                changes[key] = ldb.MessageElement(value, ldb.FLAG_MOD_REPLACE, key)
-            elif key in row:
-                changes[key] = ldb.MessageElement([], ldb.FLAG_MOD_DELETE, key)
-        if len(changes):
-            db.modify(changes)
+            fail(f"{account} not found.")
+        return rows[0].dn
+
+    def apply_memberships(changes, member):
+        db.transaction_start()
+        try:
+            for group, add_member in changes:
+                db.add_remove_group_members(group, [member], add_members_operation=add_member)
+            db.transaction_commit()
+        except Exception:
+            db.transaction_cancel()
+            raise
+
+    def set_groups(username, wanted):
+        """Make username a direct member of exactly the groups in wanted. Its primary group is left as it is."""
+        user = existing_user(username)
+        current = {group for group in user["groups"] if group != user["primaryGroup"]}
+        wanted = {existing_group(group)["name"] for group in wanted} - {user["primaryGroup"]}
+        apply_memberships([(group, True) for group in sorted(wanted - current)]
+                          + [(group, False) for group in sorted(current - wanted)], user["name"])
+
+    def unix_ids(dn, kind, account, request_values=None):
+        """Give an account Unix IDs (uidNumber/gidNumber), the next free ones from the configured start."""
+        taken_uid = {int(u["uid"]) for u in users if u["uid"].isdigit()}
+        taken_gid = {int(g["gid"]) for g in groups if g["gid"].isdigit()}
+        start = settings["idStart"]
+        if kind == "group":
+            gid = next(n for n in range(start, start + 10_000_000) if n not in taken_gid)
+            set_attributes(db, dn, {"gidNumber": gid})
+            if account.casefold() in group_names:
+                group_names[account.casefold()]["gid"] = str(gid)
+            else:
+                groups.append({"name": account, "gid": str(gid)})
+            return gid
+        values = dict(request_values or {})
+        uid = values.get("uid") or next(n for n in range(start, start + 10_000_000) if n not in taken_uid)
+        if not str(uid).isdigit() or int(uid) < 1000 or (int(uid) in taken_uid and str(uid) != existing_user(account)["uid"]):
+            fail("Choose an unused Unix UID of 1000 or more.")
+        primary = group_names.get((user_names.get(account.casefold(), {}).get("primaryGroup") or "Domain Users").casefold())
+        gid = primary["gid"] if primary and primary["gid"] else None
+        if not gid and primary:
+            gid = unix_ids(dn_of(primary["name"]), "group", primary["name"])
+        shell = values.get("shell") or "/bin/bash"
+        if shell not in SHELLS:
+            fail("Choose a login shell from the list.")
+        home = values.get("unixHome") or f"{settings['homeBase'] or '/home'}/{account}"
+        if not home.startswith("/") or re.search(r"[\x00-\x1f]", home):
+            fail("Give the Unix home folder as an absolute path.")
+        set_attributes(db, dn, {"uidNumber": int(uid), "gidNumber": int(gid), "loginShell": shell, "unixHomeDirectory": home})
+        user_names.get(account.casefold(), {}).update(uid=str(uid))
+        return uid
+
+    action = request["action"]
+    try:
+        if action in ("profile", "update-profile"):
+            return directory_profile(db, action, existing_user(name("name"))["name"], request)
+        if action == "list":
+            return {"domain": testparm("workgroup"), "realm": testparm("realm"), "users": users, "groups": groups,
+                    "computers": computers, "ous": ous, "base": str(base), "settings": settings}
+        if action == "csv-users":
+            return {"users": [{"username": user["name"], "groups": user["groups"]} for user in users],
+                    "groups": [group["name"] for group in groups]}
+        if action == "import-user":
+            username = name("name")
+            if username.casefold() in user_names:
+                fail(f"Active Directory user {username} already exists.")
+            selected = [existing_group(group)["name"] for group in directory_names(request, "groups", 100)]
+            db.transaction_start()
+            try:
+                db.newuser(username, None, useusernameascn=True, setpassword=False)
+                for group in selected:
+                    db.add_remove_group_members(group, [username], add_members_operation=True)
+                db.transaction_commit()
+            except Exception:
+                db.transaction_cancel()
+                raise
+            if settings["unixIds"]:
+                user_names[username.casefold()] = {"name": username, "primaryGroup": "Domain Users", "uid": ""}
+                unix_ids(dn_of(username), "user", username)
+        elif action == "create-user":
+            username = name("name")
+            if username.casefold() in user_names or username.casefold() in group_names:
+                fail(f"An Active Directory account called {username} already exists.")
+            selected = [existing_group(group)["name"] for group in directory_names(request, "groups", 100)]
+            target = container(request.get("ou"))
+            password = ad_password(request)
+            # Samba prompts twice. Keep the password out of the process arguments and the change records.
+            options = ["--must-change-at-next-login"] if request.get("mustChange") is True else []
+            if target:
+                options.append(f"--userou={target[:-len(str(base)) - 1]}")
+            samba("user", "create", username, *options, text=f"{password}\n{password}\n")
+            db = samdb()
+            dn = dn_of(username)
+            set_attributes(db, dn, {"displayName": request.get("displayName", ""), "accountExpires": expiry_value(request.get("expires"))})
+            apply_memberships([(group, True) for group in selected], username)
+            if settings["unixIds"] or request.get("unix"):
+                user_names[username.casefold()] = {"name": username, "primaryGroup": "Domain Users", "uid": ""}
+                unix_ids(dn, "user", username, request.get("unix"))
+            if request.get("home") is True or (request.get("home") is None and settings["autoHome"]):
+                return {"ok": True, "home": make_domain_home(db, username, settings)}
+        elif action == "password":
+            username = existing_user(name("name"))["name"]
+            password = ad_password(request)
+            options = ["--must-change-at-next-login"] if request.get("mustChange") is True else []
+            samba("user", "setpassword", username, *options, text=f"{password}\n{password}\n")
+        elif action == "update-user":
+            user = existing_user(name("name"))
+            if user["builtin"] and request.get("enabled") is False:
+                fail(f"{user['name']} is a built-in account and stays enabled here.")
+            dn = dn_of(user["name"])
+            set_attributes(db, dn, {key: request[key] for key in PROFILE_FIELDS if key in request})
+            if "expires" in request:
+                set_attributes(db, dn, {"accountExpires": expiry_value(request["expires"])})
+            if "groups" in request:
+                set_groups(user["name"], directory_names(request, "groups", 500))
+            if isinstance(request.get("unix"), dict):
+                unix_ids(dn, "user", user["name"], request["unix"])
+            if isinstance(request.get("enabled"), bool) and request["enabled"] != user["enabled"]:
+                samba("user", "enable" if request["enabled"] else "disable", user["name"])
+            if request.get("ou") and not user["builtin"]:
+                move(dn, request["ou"])
+        elif action in ("enable", "disable"):
+            user = existing_user(name("name"))
+            if user["builtin"] and action == "disable":
+                fail(f"{user['name']} is a built-in account and stays enabled here.")
+            samba("user", action, user["name"])
+        elif action == "unlock":
+            samba("user", "unlock", existing_user(name("name"))["name"])
+        elif action == "make-home":
+            return {"ok": True, "home": make_domain_home(db, existing_user(name("name"))["name"], settings)}
+        elif action == "delete-user":
+            user = existing_user(name("name"))
+            if user["builtin"]:
+                fail(f"{user['name']} is a built-in account and can't be deleted.")
+            samba("user", "delete", user["name"])
+        elif action == "create-group":
+            group = name("name")
+            if group.casefold() in group_names or group.casefold() in user_names:
+                fail(f"An Active Directory account called {group} already exists.")
+            scope = request.get("scope", "Global")
+            kind = "Security" if request.get("security", True) else "Distribution"
+            if scope not in ("Global", "Domain", "Universal"):
+                fail("Choose the group's scope.")
+            options = [f"--group-scope={scope}", f"--group-type={kind}"]
+            target = container(request.get("ou"))
+            if target:
+                options.append(f"--groupou={target[:-len(str(base)) - 1]}")
+            if request.get("description"):
+                options.append(f"--description={request['description']}")
+            samba("group", "add", group, *options)
+            db = samdb()
+            members = directory_names(request, "members")
+            if members:
+                for member in members:
+                    if member.casefold() not in user_names and member.casefold() not in group_names:
+                        fail(f"{member} not found.")
+                db.add_remove_group_members(group, members, add_members_operation=True)
+            if settings["unixIds"]:
+                unix_ids(dn_of(group), "group", group)
+        elif action == "update-group":
+            group = existing_group(name("name"))
+            dn = dn_of(group["name"])
+            if "description" in request:
+                set_attributes(db, dn, {"description": request["description"]})
+            if request.get("ou") and not group["builtin"]:
+                move(dn, request["ou"])
+        elif action == "set-members":
+            group = existing_group(name("name"))
+            wanted = set()
+            for member in directory_names(request, "members"):
+                found = user_names.get(member.casefold()) or group_names.get(member.casefold())
+                if not found:
+                    fail(f"{member} not found.")
+                if found["name"] == group["name"]:
+                    fail("A group can't be a member of itself.")
+                wanted.add(found["name"])
+            # Members through their primary group aren't in the member attribute; they stay members.
+            current = set(group["members"]) - set(group["primaryOf"])
+            add, remove = sorted(wanted - current - set(group["primaryOf"])), sorted(current - wanted)
+            db.transaction_start()
+            try:
+                if add:
+                    db.add_remove_group_members(group["name"], add, add_members_operation=True)
+                if remove:
+                    db.add_remove_group_members(group["name"], remove, add_members_operation=False)
+                db.transaction_commit()
+            except Exception:
+                db.transaction_cancel()
+                raise
+            return {"ok": True, "added": add, "removed": remove}
+        elif action == "delete-group":
+            group = existing_group(name("name"))
+            if group["builtin"]:
+                fail(f"{group['name']} is a built-in group and can't be deleted.")
+            samba("group", "delete", group["name"])
+        elif action == "members":
+            return {"members": existing_group(name("name"))["members"]}
+        elif action == "create-ou":
+            label = request.get("name")
+            if not isinstance(label, str) or not re.fullmatch(r"[^,=+<>#;\\\"\x00-\x1f]{1,64}", label) or label != label.strip():
+                fail("Name the organisational unit without commas, quotes or = + < > # ; \\.")
+            parent = container(request.get("parent")) or str(base)
+            dn = f"OU={label},{parent}"
+            if any(ou["dn"].casefold() == dn.casefold() for ou in ous):
+                fail(f"{label} already exists there.")
+            db.add({"dn": dn, "objectClass": "organizationalUnit", **({"description": request["description"]} if request.get("description") else {})})
+        elif action == "update-ou":
+            ou = container(request.get("dn"))
+            if not ou or ou.startswith("CN="):
+                fail("Choose an organisational unit.")
+            if "description" in request:
+                set_attributes(db, ldb.Dn(db, ou), {"description": request["description"]})
+            label = request.get("name")
+            if label and label != ou.split(",", 1)[0][3:]:
+                if not re.fullmatch(r"[^,=+<>#;\\\"\x00-\x1f]{1,64}", label):
+                    fail("Name the organisational unit without commas, quotes or = + < > # ; \\.")
+                db.rename(ldb.Dn(db, ou), ldb.Dn(db, f"OU={label},{ou.split(',', 1)[1]}"))
+                ou = f"OU={label},{ou.split(',', 1)[1]}"
+            if request.get("parent"):
+                parent = container(request["parent"])
+                if parent.casefold().endswith(ou.casefold()):
+                    fail("An organisational unit can't go inside itself.")
+                move(ou, parent)
+        elif action == "delete-ou":
+            ou = container(request.get("dn"))
+            if not ou or ou.startswith("CN="):
+                fail("Choose an organisational unit.")
+            if ou.casefold() == f"OU=Domain Controllers,{base}".casefold():
+                fail("Domain Controllers is built in and can't be deleted.")
+            if db.search(base=ou, scope=ldb.SCOPE_ONELEVEL, attrs=[]):
+                fail("Move or delete what's in it first; only an empty organisational unit can be deleted.")
+            db.delete(ldb.Dn(db, ou))
+        elif action == "move":
+            account = name("name")
+            found = user_names.get(account.casefold()) or group_names.get(account.casefold()) or computer_names.get(account.rstrip("$").casefold())
+            if not found or found.get("builtin"):
+                fail(f"{account} can't be moved here.")
+            move(dn_of(found.get("account", found["name"])), request.get("ou"))
+        elif action == "create-computer":
+            computer = name("name").rstrip("$")
+            if not re.fullmatch(HOSTNAME_LABEL, computer.lower()) or len(computer) > 15:
+                fail("Name the computer with up to 15 letters, digits and dashes.")
+            if computer.casefold() in computer_names:
+                fail(f"Computer {computer} already exists.")
+            options = []
+            target = container(request.get("ou"))
+            if target:
+                options.append(f"--computerou={target[:-len(str(base)) - 1]}")
+            if request.get("description"):
+                options.append(f"--description={request['description']}")
+            samba("computer", "create", computer, *options)
+        elif action in ("enable-computer", "disable-computer", "reset-computer", "delete-computer"):
+            computer = existing_computer(name("name"))
+            if computer["controller"]:
+                fail(f"{computer['name']} is a domain controller; manage it on the Domain page.")
+            if action == "delete-computer":
+                samba("computer", "delete", computer["name"])
+            elif action == "reset-computer":
+                # As Windows' Reset Account: the machine password goes back to the computer's name, so the computer
+                # can join again with its existing account.
+                default = computer["name"].lower()
+                samba("user", "setpassword", computer["account"], text=f"{default}\n{default}\n")
+            else:
+                dn = dn_of(computer["account"])
+                flags = int(first(db.search(base=dn, scope=ldb.SCOPE_BASE, attrs=["userAccountControl"])[0], "userAccountControl"))
+                flags = flags & ~UF_ACCOUNTDISABLE if action == "enable-computer" else flags | UF_ACCOUNTDISABLE
+                set_attributes(db, dn, {"userAccountControl": flags})
+        elif action == "password-policy":
+            return password_policy(request)
+        elif action == "assign-unix-ids":
+            changed = 0
+            for group in [g for g in groups if not g["gid"] and g["security"]]:
+                unix_ids(dn_of(group["name"]), "group", group["name"])
+                changed += 1
+            for user in [u for u in users if not u["uid"] and u["name"] not in ("krbtgt", "Guest")]:
+                unix_ids(dn_of(user["name"]), "user", user["name"])
+                changed += 1
+            return {"ok": True, "changed": changed}
+        else:
+            fail("Unknown Active Directory action.")
     except ldb.LdbError as error:
         fail(str(error.args[-1]))
     return {"ok": True}
 
 
-def directory_accounts(request):
+POLICY_OPTIONS = {"complexity": ("--complexity", ("on", "off")), "historyLength": ("--history-length", (0, 24)),
+                  "minLength": ("--min-pwd-length", (0, 255)), "minAge": ("--min-pwd-age", (0, 998)),
+                  "maxAge": ("--max-pwd-age", (0, 999)), "lockoutThreshold": ("--account-lockout-threshold", (0, 999)),
+                  "lockoutDuration": ("--account-lockout-duration", (0, 99999)),
+                  "lockoutReset": ("--reset-account-lockout-after", (0, 99999))}
+
+
+def password_policy(request):
+    if isinstance(request.get("policy"), dict):
+        args = []
+        for key, value in request["policy"].items():
+            option, allowed = POLICY_OPTIONS.get(key, (None, None))
+            if option is None:
+                fail("Unknown password setting.")
+            if key == "complexity":
+                if value not in allowed:
+                    fail("Complexity is on or off.")
+            elif not isinstance(value, int) or isinstance(value, bool) or not allowed[0] <= value <= allowed[1]:
+                fail(f"{key} must be a whole number from {allowed[0]} to {allowed[1]}.")
+            args.append(f"{option}={value}")
+        if args:
+            ad_command(["samba-tool", "domain", "passwordsettings", "set", *args])
+    text = ad_command(["samba-tool", "domain", "passwordsettings", "show"]).stdout
+
+    def number(label):
+        found = re.search(rf"^{re.escape(label)}:\s*(\S+)", text, re.M)
+        return found[1] if found else ""
+
+    return {"complexity": number("Password complexity"), "historyLength": int(number("Password history length") or 0),
+            "minLength": int(number("Minimum password length") or 0), "minAge": int(number("Minimum password age (days)") or 0),
+            "maxAge": int(number("Maximum password age (days)") or 0),
+            "lockoutDuration": int(number("Account lockout duration (mins)") or 0),
+            "lockoutThreshold": int(number("Account lockout threshold (attempts)") or 0),
+            "lockoutReset": int(number("Reset account lockout after (mins)") or 0)}
+
+
+DIRECTORY_DEFAULTS = {"unixIds": False, "idStart": 10000, "homeBase": "", "homeShare": "", "homeDrive": "H:", "autoHome": False,
+                      "backupFolder": "", "backupKeep": 14, "backupSchedule": "off", "backupTime": "02:30", "backupWeekday": 0,
+                      "alerts": False}
+WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+UNIT_DIR = Path("/etc/systemd/system")
+CHECK_UNIT, BACKUP_UNIT = "cockpit-storage-console-ad-check", "cockpit-storage-console-ad-backup"
+STATE_DIR = P("/var/lib/cockpit-storage-console")
+NOTIFY = "/usr/local/sbin/cockpit-notify"
+
+
+def directory_settings():
+    path = ETC / "directory.json"
+    try:
+        data = json.loads(path.read_text()) if path.is_file() else {}
+    except (OSError, ValueError):
+        data = {}
+    return {key: data.get(key, default) if type(data.get(key, default)) is type(default) else default
+            for key, default in DIRECTORY_DEFAULTS.items()}
+
+
+def absolute_folder(value, label):
+    if value == "":
+        return ""
+    if not isinstance(value, str) or not value.startswith("/") or re.search(r"[\x00-\x1f]", value) or "/../" in f"{value}/" or len(value) > 400:
+        fail(f"Give the {label} as an absolute path.")
+    return value.rstrip("/") or "/"
+
+
+def save_directory_settings(request):
     need_root()
-    env = {"PATH": SAFE_PATH, "LC_ALL": "C.UTF-8", "HOME": "/root"}
+    current = directory_settings()
+    values = request.get("settings") if isinstance(request.get("settings"), dict) else {}
+    new = dict(current)
+    for key, value in values.items():
+        if key not in DIRECTORY_DEFAULTS:
+            fail("Unknown Active Directory setting.")
+        if type(value) is not type(DIRECTORY_DEFAULTS[key]):
+            fail(f"Invalid value for {key}.")
+        new[key] = value
+    new["homeBase"] = absolute_folder(new["homeBase"], "home folder location")
+    new["backupFolder"] = absolute_folder(new["backupFolder"], "backup folder")
+    if not 1000 <= new["idStart"] <= 2_000_000_000:
+        fail("Unix IDs start from 1000 or more.")
+    if not re.fullmatch(r"(|[A-Z]:)", new["homeDrive"]):
+        fail("The home drive is a letter followed by a colon, such as H:.")
+    if new["homeShare"] and not re.fullmatch(r"[^\\/:*?\"<>|\x00-\x1f]{1,80}", new["homeShare"]):
+        fail("Give the share name only.")
+    if new["backupSchedule"] not in ("off", "daily", "weekly"):
+        fail("Choose when backups run.")
+    if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", new["backupTime"]) or not 0 <= new["backupWeekday"] <= 6:
+        fail("Choose a time for backups.")
+    if not 1 <= new["backupKeep"] <= 365:
+        fail("Keep between 1 and 365 backups.")
+    if new["backupSchedule"] != "off" and not new["backupFolder"]:
+        fail("Choose a folder for the backups first.")
+    if new["alerts"] and not Path(NOTIFY).is_file():
+        fail("Alerts need the Updates plugin's notifications (cockpit-notify).")
+    if new["unixIds"] and not current["unixIds"] and ad_role() == DC_ROLE:
+        if testparm("idmap_ldb:use rfc2307").lower() not in ("yes", "true", "1"):
+            set_global_options({"idmap_ldb:use rfc2307": "yes"})
+            ad_command(["systemctl", "restart", "samba-ad-dc"], check=False)
+    ETC.mkdir(parents=True, exist_ok=True)
+    temporary = ETC / ".directory.json.new"
+    temporary.write_text(json.dumps(new, indent=2) + "\n")
+    temporary.replace(ETC / "directory.json")
+    write_timers(new)
+    return new
 
-    def run(argv, text=""):
-        result = subprocess.run(argv, input=text, capture_output=True, text=True,
-                                env=env, timeout=30, start_new_session=True)
-        if result.returncode:
-            fail(result.stderr.strip() or "Samba could not complete the operation.")
-        return result.stdout.strip()
 
-    if run(["testparm", "-s", "--parameter-name=server role"]) != "active directory domain controller":
-        fail("Active Directory account management requires a Samba domain controller.")
+def write_timers(settings):
+    """The timers this plugin owns: the domain check (alerts) and scheduled domain backups. Scheduled Tasks lists them."""
+    if PREFIX:
+        return
+    units = {
+        CHECK_UNIT: (settings["alerts"], "OnBootSec=5min\nOnUnitActiveSec=15min", "Storage Console: check the Active Directory domain",
+                     f"{RUNNER} directory-check"),
+        BACKUP_UNIT: (settings["backupSchedule"] != "off",
+                      "OnCalendar=" + ("*-*-* " if settings["backupSchedule"] == "daily" else f"{WEEKDAYS[settings['backupWeekday']]} *-*-* ")
+                      + settings["backupTime"] + ":00\nPersistent=true", "Storage Console: back up the Active Directory domain",
+                      f"{RUNNER} directory-backup"),
+    }
+    for unit, (enabled, schedule, description, command) in units.items():
+        service, timer = UNIT_DIR / f"{unit}.service", UNIT_DIR / f"{unit}.timer"
+        if enabled:
+            service.write_text(f"[Unit]\nDescription={description}\n\n[Service]\nType=oneshot\nExecStart={command}\n")
+            timer.write_text(f"[Unit]\nDescription={description}\n\n[Timer]\n{schedule}\nUnit={unit}.service\n\n[Install]\nWantedBy=timers.target\n")
+            ad_command(["systemctl", "daemon-reload"], check=False)
+            ad_command(["systemctl", "enable", "--now", f"{unit}.timer"], check=False)
+            ad_command(["systemctl", "restart", f"{unit}.timer"], check=False)
+        elif timer.exists():
+            ad_command(["systemctl", "disable", "--now", f"{unit}.timer"], check=False)
+            for path in (service, timer):
+                path.unlink(missing_ok=True)
+            ad_command(["systemctl", "daemon-reload"], check=False)
 
-    def samba(*args, text=""):
-        return run(["samba-tool", *args, "--color=never"], text)
 
-    def name(key):
-        return name_from_value(request[key])
+def make_domain_home(db, username, settings):
+    """A domain user's home folder in the configured location, owned by the user (0700), and, with a home share set,
+    their home drive in the domain (\\\\server\\share\\name on the configured letter)."""
+    base = settings["homeBase"]
+    if not base:
+        fail("Choose where domain home folders go first (Domain page, Home folders).")
+    import ldb
+    uid = gid = None
+    row = db.search(base=db.domain_dn(), scope=ldb.SCOPE_SUBTREE, expression=f"(sAMAccountName={ldb.binary_encode(username)})",
+                    attrs=["uidNumber", "gidNumber"])
+    if row and "uidNumber" in row[0]:
+        # The account's own Unix IDs (RFC 2307), the same on every server that reads them.
+        uid, gid = first(row[0], "uidNumber"), first(row[0], "gidNumber")
+    found = [] if uid else ad_command(["wbinfo", "--name-to-sid", f"{testparm('workgroup')}\\{username}"], check=False).stdout.split()
+    if found:
+        uid = ad_command(["wbinfo", "--sid-to-uid", found[0]], check=False).stdout.strip()
+        groups = ad_command(["wbinfo", "--user-info", f"{testparm('workgroup')}\\{username}"], check=False).stdout.split(":")
+        gid = groups[3] if len(groups) > 3 else None
+    if not uid or not uid.isdigit():
+        fail("The domain controller didn't give this user a Unix ID. Turn on Unix IDs, or check that samba-ad-dc is running.")
+    pfd = open_folder(base, create=True)
+    path = f"{base.rstrip('/')}/{username}"
+    try:
+        try:
+            os.mkdir(username, 0o700, dir_fd=pfd)
+        except FileExistsError:
+            pass
+        fd = os.open(username, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=pfd)
+        try:
+            if not PREFIX:
+                os.fchown(fd, int(uid), int(gid) if gid and gid.isdigit() else -1)
+            os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(pfd)
+    if settings["homeShare"]:
+        host = socket.gethostname().split(".")[0]
+        rows = db.search(base=db.domain_dn(), scope=ldb.SCOPE_SUBTREE, expression=f"(sAMAccountName={ldb.binary_encode(username)})", attrs=["homeDirectory"])
+        set_attributes(db, rows[0].dn, {"homeDirectory": f"\\\\{host}\\{settings['homeShare']}\\{username}",
+                                        "homeDrive": settings["homeDrive"]}, rows[0])
+    return path
 
+
+# ---------- DNS ----------
+
+DNS_TYPES = {"A": r"\d{1,3}(\.\d{1,3}){3}", "AAAA": r"[0-9A-Fa-f:]{2,39}", "CNAME": r"[A-Za-z0-9._-]{1,253}",
+             "MX": r"[A-Za-z0-9._-]{1,253} \d{1,5}", "TXT": r"[^\x00-\x1f\"]{1,255}", "PTR": r"[A-Za-z0-9._-]{1,253}",
+             "SRV": r"[A-Za-z0-9._-]{1,253} \d{1,5} \d{1,5} \d{1,5}", "NS": r"[A-Za-z0-9._-]{1,253}"}
+ZONE = re.compile(r"[A-Za-z0-9_-]{1,63}(\.[A-Za-z0-9_-]{1,63})+")
+DNS_NAME = re.compile(r"(@|[A-Za-z0-9_*-]{1,63}(\.[A-Za-z0-9_-]{1,63})*)")
+
+
+def dns_tool(*args):
+    return ad_command(["samba-tool", "dns", *args, "-P"], timeout=60)
+
+
+def parse_dns(text, zone, prefix=""):
+    names, current = [], None
+    for line in text.splitlines():
+        head = re.match(r"\s*Name=([^,]*), Records=(\d+), Children=(\d+)", line)
+        if head:
+            label = head[1] or "@"
+            full = label if not prefix else (prefix if label == "@" else f"{label}.{prefix}")
+            current = {"name": full, "children": int(head[3]), "records": []}
+            names.append(current)
+            continue
+        record = re.match(r"\s+([A-Z]+): (.*?)(?: \(flags=[^)]*, serial=\d+, ttl=(\d+)\))?$", line)
+        if record and current is not None:
+            current["records"].append({"type": record[1], "data": record[2].strip(), "ttl": int(record[3] or 0),
+                                       "static": "flags=f0" in line or "flags=600000f0" in line})
+    return names
+
+
+def directory_dns(request):
+    need_root()
+    if ad_role() != DC_ROLE:
+        fail("DNS is managed here on a Samba domain controller.")
     action = request["action"]
-    if action in ("profile", "update-profile"):
-        return directory_profile(action, name("name"), request)
+    if action == "zones":
+        text = dns_tool("zonelist", "127.0.0.1").stdout
+        zones = re.findall(r"pszZoneName\s*:\s*(\S+)", text)
+        return {"zones": [{"name": zone, "reverse": zone.endswith(".arpa"), "system": zone.startswith("_msdcs.")} for zone in zones],
+                "realm": testparm("realm").lower()}
+    zone = request.get("zone")
+    if not isinstance(zone, str) or not ZONE.fullmatch(zone):
+        fail("Choose a DNS zone.")
+    if action == "records":
+        name = request.get("name") or "@"
+        if not DNS_NAME.fullmatch(name):
+            fail("Invalid name.")
+        names = parse_dns(dns_tool("query", "127.0.0.1", zone, name, "ALL").stdout, zone, "" if name == "@" else name)
+        return {"names": names}
+    if action == "create-zone":
+        dns_tool("zonecreate", "127.0.0.1", zone)
+        return {"ok": True}
+    if action == "delete-zone":
+        if zone.casefold() in (testparm("realm").lower(), f"_msdcs.{testparm('realm').lower()}"):
+            fail("The domain's own zones can't be deleted.")
+        dns_tool("zonedelete", "127.0.0.1", zone)
+        return {"ok": True}
+    name, kind, data = request.get("name") or "@", request.get("type"), request.get("data")
+    if not DNS_NAME.fullmatch(name) or kind not in DNS_TYPES or not isinstance(data, str) or not re.fullmatch(DNS_TYPES[kind], data):
+        fail("Enter a name, a record type and its value in the form shown.")
+    if kind in ("A", "AAAA"):
+        ipaddress.ip_address(data)
+    if action == "add-record":
+        dns_tool("add", "127.0.0.1", zone, name, kind, data)
+    elif action == "delete-record":
+        dns_tool("delete", "127.0.0.1", zone, name, kind, data)
+    elif action == "update-record":
+        new = request.get("newData")
+        if not isinstance(new, str) or not re.fullmatch(DNS_TYPES[kind], new):
+            fail("Enter the new value in the form shown.")
+        dns_tool("update", "127.0.0.1", zone, name, kind, data, new)
+    else:
+        fail("Unknown DNS action.")
+    return {"ok": True}
+
+
+# ---------- Group Policy ----------
+
+GUID = re.compile(r"\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}")
+DEFAULT_POLICIES = {"{31B2F340-016D-11D2-945F-00C04FB984F9}", "{6AC1786C-016F-11D2-945F-00C04FB984F9}"}
+DRIVE_EXTENSIONS = "[{00000000-0000-0000-0000-000000000000}{2EA1A81B-48E5-45E9-8BB7-A6E3AC170006}][{5794DAFD-BE60-433F-88A2-1A31939AC01F}{2EA1A81B-48E5-45E9-8BB7-A6E3AC170006}]"
+
+
+def sysvol_policies():
+    return Path(testparm("path", "sysvol")) / testparm("realm").lower() / "Policies"
+
+
+def gpo_links(db):
+    """Which containers link which policies: {guid: [{container, label, enforced, disabled}]}."""
+    import ldb
+    links = {}
+    base = db.domain_dn()
+    for row in db.search(base=base, scope=ldb.SCOPE_SUBTREE, expression="(gPLink=*)", attrs=["gPLink"]):
+        for dn, flags in re.findall(r"\[LDAP://([^;\]]+);(\d+)\]", first(row, "gPLink")):
+            guid = GUID.search(dn)
+            if guid:
+                links.setdefault(guid[0].upper(), []).append({"container": str(row.dn), "label": ou_label(row.dn, base) or "Whole domain",
+                                                              "disabled": bool(int(flags) & 1), "enforced": bool(int(flags) & 2)})
+    return links
+
+
+def gpo_versions(guid):
+    gpt = sysvol_policies() / guid / "GPT.INI"
+    found = re.search(r"Version=(\d+)", gpt.read_text(errors="replace")) if gpt.is_file() else None
+    return int(found[1]) if found else 0
+
+
+def bump_gpo(db, guid, user=False, extensions=None):
+    """Raise a policy's version (the user half or the machine half) in SYSVOL and in the directory, so clients reapply it."""
+    import ldb
+    version = gpo_versions(guid) + (0x10000 if user else 1)
+    gpt = sysvol_policies() / guid / "GPT.INI"
+    gpt.write_text(f"[General]\r\nVersion={version}\r\n")
+    dn = ldb.Dn(db, f"CN={guid},CN=Policies,CN=System,{db.domain_dn()}")
+    values = {"versionNumber": version}
+    if extensions is not None:
+        values["gPCUserExtensionNames" if user else "gPCMachineExtensionNames"] = extensions
+    set_attributes(db, dn, values)
+
+
+def drive_maps(guid):
+    path = sysvol_policies() / guid / "User" / "Preferences" / "Drives" / "Drives.xml"
+    if not path.is_file():
+        return []
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring(path.read_text(encoding="utf-8-sig"))
+    return [{"letter": (d.find("Properties").get("letter") or "") + ":", "path": d.find("Properties").get("path", ""),
+             "label": d.find("Properties").get("label", ""), "uid": d.get("uid", "")} for d in root.findall("Drive")]
+
+
+def write_drive_maps(db, guid, drives):
+    from xml.sax.saxutils import quoteattr
+    folder = sysvol_policies() / guid / "User" / "Preferences" / "Drives"
+    folder.mkdir(parents=True, exist_ok=True)
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    items = "".join(
+        f'<Drive clsid="{{935D1B74-9CB8-4e3c-9914-7DD559B7A417}}" name={quoteattr(d["letter"])} status={quoteattr(d["letter"])} '
+        f'image="2" changed="{now}" uid="{d["uid"]}" bypassErrors="1"><Properties action="U" thisDrive="NOCHANGE" '
+        f'allDrives="NOCHANGE" userName="" path={quoteattr(d["path"])} label={quoteattr(d["label"])} persistent="1" '
+        f'useLetter="1" letter={quoteattr(d["letter"][0])}/></Drive>' for d in drives)
+    (folder / "Drives.xml").write_text('<?xml version="1.0" encoding="utf-8"?>\r\n'
+                                       f'<Drives clsid="{{8FDDCC1A-0C3C-43cd-A6B4-71A6DF20DA8C}}">{items}</Drives>\r\n', encoding="utf-8")
+    bump_gpo(db, guid, user=True, extensions=DRIVE_EXTENSIONS if drives else "")
+    ad_command(["samba-tool", "ntacl", "sysvolreset"], check=False, timeout=120)
+
+
+def directory_gpo(request):
+    need_root()
+    if ad_role() != DC_ROLE:
+        fail("Group Policy is managed here on a Samba domain controller.")
+    import ldb
+    db = samdb()
+    base = db.domain_dn()
+    action = request["action"]
     if action == "list":
-        available = set(samba("user", "list", "--hide-disabled").splitlines())
-        return {
-            "domain": run(["testparm", "-s", "--parameter-name=workgroup"]),
-            "users": [{"name": user, "enabled": user in available} for user in samba("user", "list").splitlines()],
-            "groups": samba("group", "list").splitlines(),
-        }
-    if action == "csv-users":
-        users = samba("user", "list").splitlines()
-        groups = samba("group", "list").splitlines()
-        memberships = {user.casefold(): [] for user in users}
-        for group in groups:
-            for user in samba("group", "listmembers", name_from_value(group)).splitlines():
-                if user.casefold() in memberships:
-                    memberships[user.casefold()].append(group)
-        return {"users": [{"username": user, "groups": memberships[user.casefold()]} for user in users],
-                "groups": groups}
-    if action == "import-user":
-        username = name("name")
-        groups = request["groups"]
-        if not isinstance(groups, list) or len(groups) > 100:
-            fail("Invalid group list.")
-        actual = {group.casefold(): group for group in samba("group", "list").splitlines()}
-        selected = [actual.get(name_from_value(group).casefold()) for group in groups]
-        if None in selected:
-            fail("One or more groups no longer exist.")
-        import ldb
-        from samba.auth import system_session
-        from samba.param import LoadParm
-        from samba.samdb import SamDB
-        lp = LoadParm()
-        lp.load_default()
-        db = SamDB(lp=lp, session_info=system_session())
+        links = gpo_links(db)
+        rows = db.search(base=f"CN=Policies,CN=System,{base}", scope=ldb.SCOPE_ONELEVEL, expression="(objectClass=groupPolicyContainer)",
+                         attrs=["displayName", "name", "versionNumber", "flags", "whenChanged"])
+        policies = []
+        for row in rows:
+            guid = first(row, "name").upper()
+            policies.append({"guid": guid, "name": first(row, "displayName"), "builtin": guid in DEFAULT_POLICIES,
+                             "disabled": int(first(row, "flags", "0")), "links": links.get(guid, []),
+                             "drives": drive_maps(guid), "changed": first(row, "whenChanged")})
+        return {"policies": sorted(policies, key=lambda p: (not p["builtin"], p["name"].casefold()))}
+    if action == "create":
+        label = request.get("name")
+        if not isinstance(label, str) or not re.fullmatch(r"[^\x00-\x1f\\/]{1,100}", label):
+            fail("Name the policy.")
+        guid = "{" + str(uuid.uuid4()).upper() + "}"
+        folder = sysvol_policies() / guid
+        dn = f"CN={guid},CN=Policies,CN=System,{base}"
         db.transaction_start()
         try:
-            db.newuser(username, None, useusernameascn=True, setpassword=False)
-            for group in dict.fromkeys(selected):
-                db.add_remove_group_members(group, [username], add_members_operation=True)
+            db.add({"dn": dn, "objectClass": "groupPolicyContainer", "displayName": label, "name": guid, "flags": "0",
+                    "versionNumber": "0", "gPCFunctionalityVersion": "2",
+                    "gPCFileSysPath": f"\\\\{testparm('realm').lower()}\\SysVol\\{testparm('realm').lower()}\\Policies\\{guid}"})
+            db.add({"dn": f"CN=User,{dn}", "objectClass": "container"})
+            db.add({"dn": f"CN=Machine,{dn}", "objectClass": "container"})
+            for part in ("Machine", "User"):
+                (folder / part).mkdir(parents=True, exist_ok=True)
+            (folder / "GPT.INI").write_text("[General]\r\nVersion=0\r\n")
             db.transaction_commit()
-        except Exception as error:
+        except Exception:
             db.transaction_cancel()
-            if isinstance(error, ldb.LdbError):
-                fail(str(error.args[-1]))
+            shutil.rmtree(folder, ignore_errors=True)
+            raise
+        ad_command(["samba-tool", "ntacl", "sysvolreset"], check=False, timeout=120)
+        return {"ok": True, "guid": guid}
+    guid = str(request.get("guid", "")).upper()
+    if not GUID.fullmatch(guid) or not db.search(base=f"CN=Policies,CN=System,{base}", scope=ldb.SCOPE_ONELEVEL, expression=f"(name={guid})", attrs=[]):
+        fail("Choose a policy.")
+    dn = ldb.Dn(db, f"CN={guid},CN=Policies,CN=System,{base}")
+    if action in ("link", "unlink"):
+        target = request.get("container") or str(base)
+        known = [str(base)] + [str(row.dn) for row in db.search(base=base, scope=ldb.SCOPE_SUBTREE, expression="(objectClass=organizationalUnit)", attrs=[])]
+        target = next((dn_text for dn_text in known if dn_text.casefold() == str(target).casefold()), None)
+        if not target:
+            fail("Choose the whole domain or an organisational unit.")
+        row = db.search(base=target, scope=ldb.SCOPE_BASE, attrs=["gPLink"])[0]
+        entries = [(d, int(f)) for d, f in re.findall(r"\[LDAP://([^;\]]+);(\d+)\]", first(row, "gPLink"))
+                   if guid.casefold() not in d.casefold()]
+        if action == "link":
+            entries.append((str(dn), 2 if request.get("enforced") else 0))
+        set_attributes(db, ldb.Dn(db, target), {"gPLink": "".join(f"[LDAP://{d};{f}]" for d, f in entries)}, row)
+    elif action == "rename":
+        label = request.get("name")
+        if not isinstance(label, str) or not re.fullmatch(r"[^\x00-\x1f\\/]{1,100}", label):
+            fail("Name the policy.")
+        set_attributes(db, dn, {"displayName": label})
+    elif action == "delete":
+        if guid in DEFAULT_POLICIES:
+            fail("The default domain policies can't be deleted.")
+        for container, _ in [(link["container"], 0) for link in gpo_links(db).get(guid, [])]:
+            row = db.search(base=container, scope=ldb.SCOPE_BASE, attrs=["gPLink"])[0]
+            entries = [(d, f) for d, f in re.findall(r"\[LDAP://([^;\]]+);(\d+)\]", first(row, "gPLink")) if guid.casefold() not in d.casefold()]
+            set_attributes(db, ldb.Dn(db, container), {"gPLink": "".join(f"[LDAP://{d};{f}]" for d, f in entries)}, row)
+        db.delete(dn, ["tree_delete:1"])
+        shutil.rmtree(sysvol_policies() / guid, ignore_errors=True)
+    elif action in ("add-drive", "remove-drive"):
+        drives = drive_maps(guid)
+        letter = str(request.get("letter", "")).upper()
+        if not re.fullmatch(r"[D-Z]:", letter):
+            fail("Choose a drive letter from D: to Z:.")
+        drives = [d for d in drives if d["letter"].upper() != letter]
+        if action == "add-drive":
+            path, label = request.get("path"), request.get("label", "")
+            if not isinstance(path, str) or not re.fullmatch(r"\\\\[A-Za-z0-9._-]+\\[^\\/:*?\"<>|\x00-\x1f]+(\\[^\\/:*?\"<>|\x00-\x1f]+)*", path):
+                fail(r"Give the share as \\server\share.")
+            if not isinstance(label, str) or len(label) > 60 or re.search(r"[\x00-\x1f]", label):
+                fail("Give a short label.")
+            drives.append({"letter": letter, "path": path, "label": label, "uid": "{" + str(uuid.uuid4()).upper() + "}"})
+        write_drive_maps(db, guid, sorted(drives, key=lambda d: d["letter"]))
+    elif action == "backup":
+        folder = backup_folder()
+        target = folder / f"gpo-{guid.strip('{}')}-{datetime.datetime.now():%Y%m%d-%H%M%S}"
+        shutil.copytree(sysvol_policies() / guid, target / "sysvol")
+        row = db.search(base=dn, scope=ldb.SCOPE_BASE, attrs=["displayName", "versionNumber", "gPCMachineExtensionNames", "gPCUserExtensionNames"])[0]
+        (target / "policy.json").write_text(json.dumps({key: first(row, key) for key in ("displayName", "versionNumber",
+                                                        "gPCMachineExtensionNames", "gPCUserExtensionNames")}, indent=2))
+        return {"ok": True, "folder": str(target)}
+    else:
+        fail("Unknown Group Policy action.")
+    return {"ok": True}
+
+
+# ---------- controllers, backups, demotion ----------
+
+def backup_folder():
+    folder = directory_settings()["backupFolder"]
+    if not folder:
+        fail("Choose a folder for domain backups first (Domain page, Backups).")
+    path = Path(folder)
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if path.is_symlink() or not path.is_dir():
+        fail("The backup folder must be a real folder.")
+    os.chmod(path, 0o700)
+    return path
+
+
+def list_backups():
+    folder = directory_settings()["backupFolder"]
+    if not folder or not Path(folder).is_dir():
+        return []
+    return sorted(({"name": path.name, "size": path.stat().st_size, "at": int(path.stat().st_mtime)}
+                   for path in Path(folder).glob("samba-backup-*.tar.bz2")), key=lambda b: b["at"], reverse=True)
+
+
+def backup_domain():
+    folder = backup_folder()
+    ad_command(["samba-tool", "domain", "backup", "offline", f"--targetdir={folder}"], timeout=1800)
+    keep = directory_settings()["backupKeep"]
+    for old in list_backups()[keep:]:
+        (folder / old["name"]).unlink(missing_ok=True)
+    newest = list_backups()[0]
+    record("backed up the Active Directory domain", f"{folder}/{newest['name']}")
+    return newest
+
+
+def controllers(db):
+    import ldb
+    config = str(db.get_config_basedn())
+    servers = db.search(base=f"CN=Sites,{config}", scope=ldb.SCOPE_SUBTREE, expression="(objectClass=server)",
+                        attrs=["dNSHostName", "name", "serverReference"])
+    settings = {str(row.dn.parent()).casefold(): str(uuid.UUID(bytes_le=bytes(row["objectGUID"][0])))
+                for row in db.search(base=f"CN=Sites,{config}", scope=ldb.SCOPE_SUBTREE, expression="(objectClass=nTDSDSA)", attrs=["objectGUID"])}
+    me = socket.gethostname().split(".")[0].casefold()
+    out = []
+    for server in servers:
+        site = str(server.dn).split(",")[2].removeprefix("CN=")
+        out.append({"name": first(server, "name"), "dns": first(server, "dNSHostName"), "site": site,
+                    "self": first(server, "name").casefold() == me, "guid": settings.get(str(server.dn).casefold(), "")})
+    return sorted(out, key=lambda c: (not c["self"], c["name"].casefold()))
+
+
+def directory_dc(request):
+    need_root()
+    action = request["action"]
+    if action == "settings":
+        return save_directory_settings(request)
+    if action == "get-settings":
+        return directory_settings()
+    if action == "backups":
+        return {"backups": list_backups(), "settings": directory_settings()}
+    if action == "delete-backup":
+        name = request.get("name")
+        if not isinstance(name, str) or not re.fullmatch(r"samba-backup-[A-Za-z0-9.:_-]+\.tar\.bz2", name):
+            fail("Choose a backup.")
+        (backup_folder() / name).unlink()
+        return {"ok": True}
+    if ad_role() != DC_ROLE:
+        fail("This server isn't a domain controller.")
+    db = samdb()
+    if action == "controllers":
+        return {"controllers": controllers(db), **replication_status()}
+    if action in ("sync-status", "replicate", "push", "kcc", "dns-register", "dbcheck-fix", "sysvol-sync", "fsmo-transfer",
+                  "fsmo-seize", "remove-dead"):
+        return directory_sync(db, action, request)
+    if action == "backup":
+        return {"ok": True, "backup": backup_domain()}
+    if action == "fix-sysvol":
+        ad_command(["samba-tool", "ntacl", "sysvolreset"], timeout=300)
+        return {"ok": True}
+    if action == "restore":
+        name = request.get("name")
+        if request.get("confirm") != testparm("realm").lower():
+            fail("Type the domain name to confirm.")
+        if not isinstance(name, str) or not (backup_folder() / name).is_file() or not name.startswith("samba-backup-"):
+            fail("Choose a backup.")
+        # A restore makes a new controller from the backup, so it needs a name no controller in the backup has.
+        server = str(request.get("serverName", ""))
+        if not re.fullmatch(HOSTNAME_LABEL, server.lower()) or len(server) > 15:
+            fail("Give the restored controller a name of up to 15 letters, digits and dashes.")
+        if any(c["name"].casefold() == server.casefold() for c in controllers(db)):
+            fail(f"{server} is already a controller in this domain; choose a new name.")
+        keep = {key: testparm(key) for key in ("interfaces", "bind interfaces only", "dns forwarder", "idmap_ldb:use rfc2307")}
+        base = Path(tempfile.mkdtemp(prefix="storage-console-ad-", dir="/var/lib"))
+        base.chmod(0o755)
+        try:
+            ad_command(["samba-tool", "domain", "backup", "restore", f"--backup-file={backup_folder() / name}",
+                        f"--targetdir={base}", f"--newservername={server}"], timeout=1800)
+            restored = base / "etc" / "smb.conf"
+            lines = restored.read_text().splitlines()
+            at = next(i for i, line in enumerate(lines) if line.strip().lower() == "[global]") + 1
+            lines[at:at] = [f"\t{key} = {value}" for key, value in keep.items() if value]
+            restored.write_text("\n".join(lines) + "\n")
+            address = next((ip for ip in keep["interfaces"].split() if not ip.startswith("127.")), "127.0.0.1")
+            activate_samba(restored, ["samba-ad-dc"], "samba-ad-dc", [(address, 389)])
+        except BaseException:
+            shutil.rmtree(base, ignore_errors=True)
             raise
         return {"ok": True}
-    if action == "members":
-        return {"members": samba("group", "listmembers", name("name")).splitlines()}
-    if action in ("create-user", "password"):
-        password = ad_password(request)
-        # Samba prompts twice. Keep the password out of the process arguments and the audit log.
-        options = ["--must-change-at-next-login"] if request.get("mustChange") is True else []
-        samba("user", "create" if action == "create-user" else "setpassword",
-              name("name"), *options, text=f"{password}\n{password}\n")
-    elif action in ("enable", "disable"):
-        samba("user", action, name("name"))
-    elif action == "create-group":
-        samba("group", "add", name("name"))
-    elif action in ("add-member", "remove-member"):
-        samba("group", "addmembers" if action == "add-member" else "removemembers",
-              name("name"), name("member"))
-    else:
-        fail("Unknown Active Directory action.")
-    return {"ok": True}
+    if action == "demote":
+        others = [c for c in controllers(db) if not c["self"]]
+        if not others:
+            fail("This is the domain's only controller. Use Remove the domain instead.")
+        user, password = ad_admin(request)
+        target = request.get("server") or others[0]["dns"] or others[0]["name"]
+        if not any(target in (c["dns"], c["name"]) for c in others):
+            fail("Choose another domain controller to hand over to.")
+        ad_with_password(["samba-tool", "domain", "demote", "-U", user, f"--server={target}"], password, timeout=900)
+        return retire_controller()
+    if action == "remove-domain":
+        if [c for c in controllers(db) if not c["self"]]:
+            fail("Other domain controllers still serve this domain. Demote this one instead.")
+        if request.get("confirm") != testparm("realm").lower():
+            fail("Type the domain name to confirm.")
+        kept = backup_domain() if directory_settings()["backupFolder"] else None
+        result = retire_controller()
+        return {**result, "backup": kept}
+    fail("Unknown domain controller action.")
+
+
+FSMO_ROLES = {"SchemaMasterRole": "schema", "InfrastructureMasterRole": "infrastructure", "RidAllocationMasterRole": "rid",
+              "PdcEmulationMasterRole": "pdc", "DomainNamingMasterRole": "naming", "DomainDnsZonesMasterRole": "domaindns",
+              "ForestDnsZonesMasterRole": "forestdns"}
+SYNC_HINTS = [
+    (r"WERR_DS_DRA_ACCESS_DENIED|ACCESS_DENIED", "The controllers don't trust each other's machine accounts. Check both clocks, then rejoin the failing controller if it persists."),
+    (r"clock skew|KRB5KRB_AP_ERR_SKEW|time", "The controllers' clocks differ by more than 5 minutes. Fix time synchronisation on both."),
+    (r"NT_STATUS_CONNECTION_REFUSED|NT_STATUS_IO_TIMEOUT|NT_STATUS_HOST_UNREACHABLE|CONNECTION_RESET|NT_STATUS_NETWORK_UNREACHABLE",
+     "This controller can't reach the other one. Check that it's running and that ports 135, 389, 445 and 49152 and up are open between them."),
+    (r"resolve|NT_STATUS_OBJECT_NAME_NOT_FOUND|WERR_DNS|BADFILE|FILE_NOT_FOUND|name not found|name is not found",
+     "This controller can't find the other one in DNS. Use Re-register DNS records (it also restores the controllers' replication aliases), add the other controller's address if it doesn't resolve, then Replicate now."),
+    (r"WERR_DS_DRA_NO_REPLICA|WERR_DS_DRA_SOURCE_DISABLED", "The replication link is gone or disabled. Use Recalculate replication links."),
+    (r"WERR_DS_DRA_SCHEMA_MISMATCH|SCHEMA", "The schema differs between controllers. Use Full resync from the schema master."),
+    (r"WERR_BAD_NET_RESP|WERR_GEN_FAILURE|replPropertyMetaData|CNF:",
+     "Conflicting copies of an object (often a DNS record both controllers made) stop this partition. Use Full resync from that controller."),
+]
+
+
+def sync_hint(message):
+    return next((hint for pattern, hint in SYNC_HINTS if re.search(pattern, message or "", re.I)), "")
+
+
+def fsmo_roles():
+    text = ad_command(["samba-tool", "fsmo", "show"], check=False).stdout
+    roles = {}
+    for line in text.splitlines():
+        found = re.match(r"(\w+) owner: CN=NTDS Settings,CN=([^,]+),", line)
+        if found and found[1] in FSMO_ROLES:
+            roles[FSMO_ROLES[found[1]]] = found[2]
+    return roles
+
+
+def peer_address(name, known):
+    """A controller of this domain, by name, and the address to reach it."""
+    match = next((c for c in known if c["name"].casefold() == str(name).casefold() and not c["self"]), None)
+    if not match:
+        fail("Choose another domain controller.")
+    address = None
+    try:
+        address = socket.gethostbyname(match["dns"] or match["name"])
+    except OSError:
+        found = ad_command(["samba-tool", "dns", "query", "127.0.0.1", testparm("realm").lower(), match["name"].lower(), "A", "-P"], check=False).stdout
+        ip = re.search(r"A: (\d+\.\d+\.\d+\.\d+)", found)
+        address = ip[1] if ip else None
+    return match, address
+
+
+def missing_aliases(known):
+    """Controllers whose replication alias (<NTDS GUID>._msdcs.<realm> pointing at the controller) is missing: other
+    controllers can't find them to replicate (WERR_FILE_NOT_FOUND / WERR_BADFILE)."""
+    zone = f"_msdcs.{testparm('realm').lower()}"
+    return [c for c in known if c["guid"] and c["dns"] and
+            ad_command(["samba-tool", "dns", "query", "127.0.0.1", zone, c["guid"], "CNAME", "-P"], check=False).returncode]
+
+
+def clock_offset(address):
+    """Seconds the other controller's clock is ahead of this one's (both read in the same time zone)."""
+    text = ad_command(["net", "time", "-S", address], check=False, timeout=15).stdout.strip()
+    here = ad_command(["date", "+%a %b %d %H:%M:%S %Y"], check=False).stdout.strip()
+    try:
+        remote = datetime.datetime.strptime(text, "%a %b %d %H:%M:%S %Y")
+        local = datetime.datetime.strptime(here, "%a %b %d %H:%M:%S %Y")
+    except ValueError:
+        return None
+    return int((remote - local).total_seconds())
+
+
+def directory_sync(db, action, request):
+    """See and repair replication between this controller and the others."""
+    known = controllers(db)
+    me = next((c["name"] for c in known if c["self"]), socket.gethostname().split(".")[0])
+    status = replication_status()
+    if action == "sync-status":
+        peers = []
+        for c in [c for c in known if not c["self"]]:
+            try:
+                _, address = peer_address(c["name"], known)
+            except ValueError:
+                address = None
+            peers.append({**c, "address": address or "", "offset": clock_offset(address) if address else None,
+                          "resolves": bool(address)})
+        for link in status["neighbors"] + status["outbound"]:
+            link["hint"] = sync_hint(link["message"]) if link["failures"] else ""
+        policies = sorted(p.name.upper() for p in sysvol_policies().iterdir() if GUID.fullmatch(p.name)) if sysvol_policies().is_dir() else []
+        import ldb
+        listed = sorted(first(row, "name").upper() for row in db.search(base=f"CN=Policies,CN=System,{db.domain_dn()}", scope=ldb.SCOPE_ONELEVEL,
+                                                                          expression="(objectClass=groupPolicyContainer)", attrs=["name"]))
+        return {**status, "controllers": known, "peers": peers, "roles": fsmo_roles(), "self": me,
+                "missingAliases": [c["name"] for c in missing_aliases(known)],
+                "sysvol": {"missing": sorted(set(listed) - set(policies)), "extra": sorted(set(policies) - set(listed))}}
+    if action in ("replicate", "push"):
+        peer = request.get("peer")
+        full = request.get("full") is True
+        links = [link for link in status["neighbors"] if link["peer"] and (not peer or link["peer"].casefold() == str(peer).casefold())]
+        if peer and not links and any(c["name"].casefold() == str(peer).casefold() and not c["self"] for c in known):
+            # A new controller gets links when Samba next recalculates them (every 15 minutes): do that now.
+            ad_command(["samba-tool", "drs", "kcc", "127.0.0.1", "-P"], check=False, timeout=300)
+            status = replication_status()
+            links = [link for link in status["neighbors"] if link["peer"].casefold() == str(peer).casefold()]
+        if peer and not links:
+            fail("This controller doesn't replicate with that one. Use Recalculate replication links on both controllers.")
+        done, direct = [], False
+        # DNS and configuration first, so the partner's records arrive before the rest needs them.
+        order = sorted(links, key=lambda link: (0 if "DnsZones" in link["partition"] else 1 if link["partition"].startswith("CN=") else 2))
+        for link in order:
+            source, target = (link["peer"], me) if action == "replicate" else (me, link["peer"])
+            argv = ["samba-tool", "drs", "replicate", target, source, link["partition"], "-P", *(["--full-sync"] if full else [])]
+            result = ad_command(argv, check=False, timeout=900)
+            if result.returncode and action == "replicate":
+                # The server couldn't find its partner (often a missing DNS alias): pull directly from here instead,
+                # by name and then by address, a few times, since a partner can briefly refuse right after a change.
+                address = peer_address(link["peer"], known)[1]
+                for attempt in range(4):
+                    via = [*argv[:4], address if attempt % 2 and address else source, *argv[5:]]
+                    result = ad_command([*via, "--local"], check=False, timeout=900)
+                    if result.returncode == 0 or "Invalid username or password" not in result.stderr + result.stdout:
+                        break
+                    time.sleep(2)
+                direct = direct or result.returncode == 0
+            if result.returncode:
+                message = (result.stderr.strip() or result.stdout.strip())[-600:]
+                fail(f"{link['partition']} from {source}: {message}" + (f" {sync_hint(message)}" if sync_hint(message) else ""))
+            done.append(f"{link['partition']} from {source} to {target}")
+        return {"ok": True, "replicated": len(done), "done": done, "direct": direct}
+    if action == "kcc":
+        ad_command(["samba-tool", "drs", "kcc", "127.0.0.1", "-P"], timeout=300)
+        return {"ok": True}
+    if action == "dns-register":
+        # samba_dnsupdate's default needs nsupdate (bind9-dnsutils), often missing in containers; samba-tool's RPC doesn't.
+        ips = [ip for ip in testparm("interfaces").split() if re.fullmatch(r"[0-9.]+|[0-9a-fA-F:]+", ip)]
+        lan = [ip for ip in ips if not ip.startswith("127.") and ip != "::1"] or ips
+        result = ad_command(["samba_dnsupdate", "--all-names", "--use-samba-tool", *[f"--current-ip={ip}" for ip in lan]],
+                            check=False, timeout=600)
+        added = []
+        zone = f"_msdcs.{testparm('realm').lower()}"
+        for c in missing_aliases(known):
+            ad_command(["samba-tool", "dns", "add", "127.0.0.1", zone, c["guid"], "CNAME", c["dns"], "-P"])
+            added.append(c["name"])
+        # A record that's already there is reported as a failure; only other errors are.
+        errors = [line for line in (result.stdout + result.stderr).splitlines()
+                  if re.search(r"ERROR|Failed (?!update of)", line) and "ALREADY_EXISTS" not in line]
+        if errors:
+            fail("\n".join(errors)[-1500:])
+        return {"ok": True, "aliases": added}
+    if action == "dbcheck-fix":
+        result = ad_command(["samba-tool", "dbcheck", "--cross-ncs", "--fix", "--yes"], check=False, timeout=1800)
+        found = re.search(r"Checked \d+ objects \((\d+) errors\)", result.stdout + result.stderr)
+        after = ad_command(["samba-tool", "dbcheck", "--cross-ncs"], check=False, timeout=1800)
+        left = re.search(r"Checked \d+ objects \((\d+) errors\)", after.stdout + after.stderr)
+        return {"ok": True, "found": int(found[1]) if found else None, "remaining": int(left[1]) if left else None}
+    if action == "sysvol-sync":
+        # Samba doesn't replicate SYSVOL: copy the policies from another controller (normally the PDC emulator, where
+        # policies are edited), keeping this controller's copy beside it.
+        source = request.get("peer") or fsmo_roles().get("pdc")
+        if not source or source.casefold() == me.casefold():
+            fail("This controller holds the PDC emulator role, so its SYSVOL is the one others copy. Run this on the other controllers.")
+        peer, address = peer_address(source, known)
+        if not address:
+            fail(f"{peer['name']}'s address doesn't resolve. Re-register DNS records first.")
+        realm = testparm("realm").lower()
+        work = Path(tempfile.mkdtemp(prefix="storage-console-sysvol-", dir="/var/lib"))
+        try:
+            ad_command(["smbclient", f"//{peer['dns'] or peer['name']}/sysvol", "-P", "-I", address, "-D", f"{realm}/Policies",
+                        "-c", f"prompt OFF; recurse ON; lcd {work}; mget *"], timeout=900)
+            fetched = {p.name.upper() for p in work.iterdir() if GUID.fullmatch(p.name)}
+            import ldb
+            listed = {first(row, "name").upper() for row in db.search(base=f"CN=Policies,CN=System,{db.domain_dn()}", scope=ldb.SCOPE_ONELEVEL,
+                                                                       expression="(objectClass=groupPolicyContainer)", attrs=["name"])}
+            missing = listed - fetched
+            if missing and request.get("force") is not True:
+                fail(f"{peer['name']} is missing {len(missing)} of the domain's policies, so copying from it would lose them. "
+                     "Copy from another controller, or choose Copy anyway.")
+            target = sysvol_policies()
+            kept = target.with_name(f"Policies.storage-console-{datetime.datetime.now():%Y%m%d-%H%M%S}")
+            shutil.copytree(target, kept)
+            for item in target.iterdir():
+                shutil.rmtree(item) if item.is_dir() else item.unlink()
+            for item in work.iterdir():
+                shutil.move(str(item), target / item.name)
+            ad_command(["samba-tool", "ntacl", "sysvolreset"], timeout=600)
+            return {"ok": True, "copied": len(fetched), "kept": str(kept), "from": peer["name"]}
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+    if action == "fsmo-transfer":
+        user, password = ad_admin(request)
+        ad_with_password(["samba-tool", "fsmo", "transfer", "--role=all", "-U", user], password, timeout=300)
+        return {"ok": True, "roles": fsmo_roles()}
+    if action == "fsmo-seize":
+        holder = request.get("holder")
+        roles = fsmo_roles()
+        if request.get("confirm") != holder or not holder or holder.casefold() == me.casefold() or holder not in roles.values():
+            fail("Type the name of the controller that holds the roles to confirm.")
+        for role, owner in roles.items():
+            if owner.casefold() == holder.casefold():
+                ad_command(["samba-tool", "fsmo", "seize", f"--role={role}", "--force"], text="y\n", timeout=300)
+        return {"ok": True, "roles": fsmo_roles()}
+    if action == "remove-dead":
+        name = request.get("peer")
+        peer = next((c for c in known if c["name"].casefold() == str(name).casefold() and not c["self"]), None)
+        if not peer or request.get("confirm") != peer["name"]:
+            fail("Type the dead controller's name to confirm.")
+        if peer["name"] in fsmo_roles().values():
+            fail(f"{peer['name']} still holds roles. Take them over here first (Seize roles).")
+        ad_command(["samba-tool", "domain", "demote", f"--remove-other-dead-server={peer['name']}"], timeout=900)
+        # Removal leaves links to the deleted controller (msDS-NC-Replica-Locations and the like); dbcheck clears them.
+        ad_command(["samba-tool", "dbcheck", "--cross-ncs", "--fix", "--yes"], check=False, timeout=1800)
+        return {"ok": True}
+    fail("Unknown replication action.")
+
+
+def retire_controller():
+    """After demotion (or removing the last controller): stop samba-ad-dc and go back to the configuration from
+    before the domain, keeping the domain's folder renamed so nothing is lost."""
+    private = Path(testparm("private dir"))
+    ad_command(["systemctl", "disable", "--now", "samba-ad-dc"], check=False)
+    previous = PREVIOUS_CONF.read_text() if PREVIOUS_CONF.is_file() else ""
+    if "active directory domain controller" in previous.lower() or not previous:
+        previous = "[global]\n    workgroup = WORKGROUP\n    server role = standalone server\n    include = registry\n"
+    temporary = SAMBA_CONF.with_name("smb.conf.storage-console-new")
+    temporary.write_text(previous)
+    temporary.replace(SAMBA_CONF)
+    kept = ""
+    folder = private.parent
+    if folder.name.startswith("storage-console-ad-") and folder.is_dir():
+        kept = str(folder.with_name(f"{folder.name}.retired-{datetime.datetime.now():%Y%m%d-%H%M%S}"))
+        folder.rename(kept)
+    ad_command(["systemctl", "enable", "--now", "smbd"], check=False)
+    return {"ok": True, "kept": kept}
+
+
+def directory_check():
+    """Run by the check timer: send an alert through Updates' notifications when a check newly fails or an account
+    is newly locked out, and again when everything is fine after a problem."""
+    need_root()
+    if not directory_settings()["alerts"] or ad_role() != DC_ROLE:
+        return {"skipped": True}
+    STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o750)
+    state_file = STATE_DIR / "ad-check.json"
+    try:
+        before = json.loads(state_file.read_text())
+    except (OSError, ValueError):
+        before = {}
+    checks = directory_checks()
+    problems = {c["id"]: c for c in checks if c["state"] != "ok" and c["id"] != "lockouts"}
+    locked = next((c["detail"] for c in checks if c["id"] == "lockouts" and c["state"] != "ok"), "")
+    locked_now = set(filter(None, (n.strip() for n in locked.split(","))))
+    sent = []
+    new = {k: v for k, v in problems.items() if before.get("problems", {}).get(k) != v["state"]}
+    host = socket.gethostname()
+    if new and Path(NOTIFY).is_file():
+        text = "\n".join(f"{c['label']}: {c['detail']}" for c in new.values())
+        ad_command([NOTIFY, "send", "storage", f"Active Directory on {host} needs attention", text], check=False)
+        sent.append("problems")
+    if not problems and before.get("problems") and Path(NOTIFY).is_file():
+        ad_command([NOTIFY, "send", "storage", f"Active Directory on {host} is healthy again", "All checks pass."], check=False)
+        sent.append("recovered")
+    newly = sorted(locked_now - set(before.get("locked", [])))
+    if newly and Path(NOTIFY).is_file():
+        ad_command([NOTIFY, "send", "storage", f"Locked out on {host}: {', '.join(newly[:10])}",
+                    "Too many wrong passwords. Unlock the accounts on Storage Console's Users page if they're genuine."], check=False)
+        sent.append("lockouts")
+    state_file.write_text(json.dumps({"problems": {k: v["state"] for k, v in problems.items()}, "locked": sorted(locked_now)}))
+    return {"ok": True, "sent": sent, "problems": len(problems)}
 
 
 def name_from_value(value):
@@ -786,6 +2272,17 @@ def main(args):
         return directory_accounts(json.loads(sys.stdin.read(65536) or "{}"))
     if args == ["directory-setup"]:
         return directory_setup(json.loads(sys.stdin.read(65536) or "{}"))
+    if args == ["directory-dns"]:
+        return directory_dns(json.loads(sys.stdin.read(65536) or "{}"))
+    if args == ["directory-gpo"]:
+        return directory_gpo(json.loads(sys.stdin.read(65536) or "{}"))
+    if args == ["directory-dc"]:
+        return directory_dc(json.loads(sys.stdin.read(65536) or "{}"))
+    if args == ["directory-check"]:
+        return directory_check()
+    if args == ["directory-backup"]:
+        need_root()
+        return backup_domain()
     if args == ["users-csv"]:
         try:
             return users_csv(sys.stdin.read(1024 * 1024 + 1))

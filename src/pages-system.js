@@ -127,27 +127,79 @@ function directorySettingsPanel() {
     const directory = S.directory;
     const setup = S.directorySetup;
     const standalone = setup && ["", "standalone server"].includes(setup.role);
+    const member = setup?.role === "member server";
+    const installing = S.installing.has("samba-ad-dc");
+    const off = S.admin !== true;
     return h("div", { class: "panel" },
-        h("div", { class: "panel-title" }, icon("users"), "Active Directory"),
+        h("div", { class: "panel-title" }, icon("domain"), "Active Directory", " ",
+            setup ? badge(setup.role === "active directory domain controller" ? "Domain controller" : member ? (setup.trusted ? "Domain member" : "Domain member: trust failed")
+                : setup.installed ? "Installed, no domain" : "Not set up", setup.role === "active directory domain controller" || (member && setup.trusted) ? "ok" : member ? "bad" : "") : null),
+        errBanner("directory"),
+        errBanner("directorySetup"),
         h("div", { class: "panel-body" },
-            errBanner("directory"),
-            errBanner("directorySetup"),
-            h("p", {}, directory ? `Domain: ${directory.domain}`
-                : S.ids?.dc ? "This server is a Samba domain controller. Enable administrative access to manage domain accounts."
-                    : "This server is not configured as a Samba domain controller."),
-            directory ? btn("Reset domain password…", directoryPasswordPicker) : null,
-            standalone ? btn(setup.installed ? "Set up a new domain…" : "Install Samba AD…",
-                setup.installed ? directoryProvisionModal : directoryInstallModal,
-                { kind: "primary", disabled: S.admin !== true }) : null,
-            standalone && setup.installed ? btn("Uninstall Samba AD…", () => confirmModal(
-                "Uninstall Samba AD", "Remove the Samba AD package from this standalone server? Configuration files will be retained.",
-                "Uninstall", async () => {
-                    await NAS.directorySetup("uninstall", { confirm: true });
-                    toast("Samba AD package removed.");
-                    await loadDirectorySetup();
-                }), { kind: "danger" }) : null,
-            setup?.role === "active directory domain controller" ?
-                helpText("To uninstall Samba AD here, demote this controller first. Package removal is blocked while it hosts the domain.") : null));
+            h("p", {}, directory ? `This server is a domain controller for ${directory.realm} (${directory.domain}). Domain users and groups are on the Users and User Groups pages, beside local accounts; the domain itself is under Active Directory in the sidebar.`
+                : member ? `This server is a member of ${setup.realm} (${setup.workgroup}). Domain users and groups can be given access to its shared folders.`
+                    : S.ids?.dc ? "This server is a Samba domain controller."
+                        : "Make this server the controller of a new domain, another controller of an existing one, or a member file server of an existing domain."),
+            h("div", { class: "row" },
+                directory ? btn("Open the domain", () => cockpit.location.go(["domain"]), { kind: "primary" }) : null,
+                member ? btn("Leave the domain…", () => adminModal("Leave the domain", `Leave ${setup.realm}? Domain accounts lose access to this server's shares; local accounts keep theirs.`,
+                    "Leave", fields => NAS.leaveDomain(fields), "Left the domain"), { kind: "danger", disabled: off }) : null,
+                standalone && !setup.installed ? btn(installing ? "Installing…" : "Install Samba AD", directoryInstallModal,
+                    { ic: "download", disabled: off || S.installing.size > 0 }) : null,
+                standalone && setup.installed ? btn("Set up a new domain…", directoryProvisionModal, { kind: "primary", disabled: off }) : null,
+                standalone && setup.installed ? btn("Join as a domain controller…", () => directoryJoinModal(true), { disabled: off }) : null,
+                standalone ? btn("Join a domain as a member…", () => directoryJoinModal(false), { disabled: off }) : null,
+                standalone && setup.installed ? btn("Uninstall Samba AD", directoryUninstallModal, { kind: "danger", disabled: off }) : null),
+            setup?.role === "active directory domain controller"
+                ? h("p", { class: "help" }, "To stop being a domain controller, use the Domain page.") : null,
+            standalone ? h("p", { class: "help" }, "A domain controller needs Samba AD installed, a static IPv4 address, a free DNS port (53) and, in an unprivileged LXC, UID/GID mappings that cover 3000000–3007999. A member only needs to reach the domain's controllers.") : null));
+}
+
+/* A dialog asking for a domain administrator's name and password, for joining, leaving and demoting. */
+function adminModal(title, message, label, action, done) {
+    const m = { adminUser: "Administrator", adminPassword: "" };
+    openModal({
+        title, size: "small", saveLabel: label, kind: "danger solid",
+        render: () => h("div", { class: "form" }, h("p", { class: "full" }, message),
+            field("Domain administrator", textIn(m, "adminUser", { autocomplete: "off" })),
+            field("Password", h("input", { type: "password", autocomplete: "current-password", oninput: e => { m.adminPassword = e.target.value } }))),
+        onSave: async () => {
+            await action(m); toast(done); await load(); await loadDirectorySetup();
+            if (S.page === "domain") await loadDomainPage();
+        },
+    });
+}
+
+function directoryJoinModal(controller) {
+    const m = { realm: "", domain: "", server: "", address: "", forwarder: "", adminUser: "Administrator", adminPassword: "", confirm: false };
+    openModal({
+        title: controller ? "Join a domain as a domain controller" : "Join a domain as a member", saveLabel: "Join",
+        render: () => h("div", { class: "form" },
+            h("p", { class: "full help" }, controller
+                ? "This server becomes another controller of an existing domain: it copies the whole directory and shares the load. Use it so the domain survives losing one controller."
+                : "This file server joins an existing domain, so domain users and groups can be given access to its shared folders. Its local accounts stay."),
+            field("DNS domain", textIn(m, "realm", { placeholder: "lab.example.test", spellcheck: "false" })),
+            field("Short domain name", textIn(m, "domain", { placeholder: "LAB", spellcheck: "false" })),
+            field("A domain controller's address", textIn(m, "server", { placeholder: "192.168.1.10", spellcheck: "false" })),
+            controller ? [
+                field("This server's static IPv4 address", textIn(m, "address", { placeholder: "192.168.1.11", spellcheck: "false" })),
+                field("Upstream DNS IPv4 address", textIn(m, "forwarder", { placeholder: "192.168.1.1", spellcheck: "false" })),
+            ] : null,
+            field("Domain administrator", textIn(m, "adminUser", { autocomplete: "off" })),
+            field("Password", h("input", { type: "password", autocomplete: "current-password", oninput: e => { m.adminPassword = e.target.value } }),
+                helpText("Used once to join, then forgotten. Never recorded.")),
+            checkIn(m, "confirm", controller ? "I want this server to become a controller of this domain" : "I want this server to join this domain")),
+        onSave: async () => {
+            if (!m.confirm) throw new Error("Confirm that you want to join the domain.");
+            const { realm, domain, server, address, forwarder, adminUser, adminPassword } = m;
+            if (controller) await NAS.joinDomainController({ realm, domain, server, address, forwarder, adminUser, adminPassword });
+            else await NAS.joinDomainMember({ realm, domain, server, adminUser, adminPassword });
+            toast(controller ? `This server is now a controller of ${realm}` : `Joined ${realm}`);
+            await load("ids", "services");
+            await loadDirectorySetup();
+        },
+    });
 }
 
 async function loadDirectorySetup() {
@@ -163,11 +215,25 @@ async function loadDirectorySetup() {
 }
 
 function directoryInstallModal() {
-    confirmModal("Install Samba Active Directory",
-        "Install the Samba AD domain controller package from this server’s APT repositories? This does not create or join a domain.",
-        "Install", async () => {
-            await NAS.directorySetup("install");
-            toast("Samba AD package installed.");
+    openModal({
+        title: "Install Samba AD", size: "small", saveLabel: "Install",
+        render: () => h("p", {}, "Install the Samba AD domain controller package (samba-ad-dc) from the NAS container's configured apt repositories? This doesn't create or join a domain."),
+        onSave: async () => {
+            S.installing.add("samba-ad-dc"); render();
+            try {
+                await NAS.installDirectory();
+                toast("samba-ad-dc installed");
+            } finally { S.installing.delete("samba-ad-dc"); render() }
+            await loadDirectorySetup();
+        },
+    });
+}
+
+function directoryUninstallModal() {
+    confirmModal("Uninstall Samba AD", "Remove the samba-ad-dc package from this standalone server? Its configuration files are kept.",
+        "Uninstall", async () => {
+            await NAS.uninstallDirectory();
+            toast("samba-ad-dc removed");
             await loadDirectorySetup();
         });
 }
@@ -180,35 +246,20 @@ function directoryProvisionModal() {
             h("p", { class: "full help" }, "This creates a new domain and switches this standalone Samba server to a domain controller. It does not join an existing domain."),
             field("DNS domain", textIn(m, "realm", { placeholder: "lab.example.test" })),
             field("Short domain name", textIn(m, "domain", { placeholder: "LAB" })),
-            field("Static server IPv4 address", textIn(m, "address")),
-            field("Upstream DNS IPv4 address", textIn(m, "forwarder")),
+            field("Static server IPv4 address", textIn(m, "address", { placeholder: "192.168.1.10", spellcheck: "false" })),
+            field("Upstream DNS IPv4 address", textIn(m, "forwarder", { placeholder: "192.168.1.1", spellcheck: "false" }),
+                helpText("Names outside the domain are looked up here.")),
             field("Domain Administrator password", h("input", { type: "password", autocomplete: "new-password", oninput: e => { m.password = e.target.value; } })),
             field("Confirm password", h("input", { type: "password", autocomplete: "new-password", oninput: e => { m.confirmation = e.target.value; } })),
             checkIn(m, "confirm", "I want this standalone server to become a controller for a new domain")),
         onSave: async () => {
-            if (!m.password || m.password !== m.confirmation) throw new Error("Enter matching passwords.");
+            if (!m.password || m.password !== m.confirmation) throw new Error("Passwords don't match.");
             if (!m.confirm) throw new Error("Confirm that you want to create a new domain.");
-            const { realm, domain, address, forwarder, password, confirm } = m;
-            const result = await NAS.directorySetup("provision", { realm, domain, address, forwarder, password, confirm });
-            await NAS.recordChange(`Created Active Directory domain ${result.realm}`);
-            toast(`Created ${result.realm}. Configure this host and domain clients to use ${result.address} for AD DNS.`);
+            const { realm, domain, address, forwarder, password } = m;
+            const result = await NAS.provisionDirectory({ realm, domain, address, forwarder, password });
+            toast(`Domain ${result.realm} created. Point this server and domain computers at ${result.address} for DNS.`);
             await load("ids", "services");
             await loadDirectorySetup();
-        },
-    });
-}
-
-function directoryPasswordPicker() {
-    const m = { name: "" };
-    const dialog = openModal({
-        title: "Reset domain password", saveLabel: "Continue", size: "small",
-        render: () => field("Domain user", selectIn(m, "name", [["", "Choose a user"],
-            ...S.directory.users.map(user => [user.name, qualifiedAccount(user.name)]).sort((a, b) => a[0].localeCompare(b[0]))])),
-        onSave: () => {
-            const user = S.directory.users.find(user => user.name === m.name);
-            if (!user) throw new Error("Choose a domain user.");
-            dialog.close();
-            directoryPassword(user);
         },
     });
 }
@@ -244,30 +295,76 @@ function directoryHealthPanel() {
         }
     }
     return h("div", { class: "panel" },
-        h("div", { class: "panel-title" }, icon("users"), "Active Directory", " ", badge(label, tone),
-            h("span", { class: "spacer" }), btn("Refresh", () => loadDirectoryHealth().then(render), { disabled: S.admin !== true })),
+        h("div", { class: "panel-title" }, icon("domain"), "Active Directory", " ", badge(label, tone),
+            h("span", { class: "spacer" }), btn("Refresh", () => loadDirectoryHealth().then(render), { ic: "refresh", disabled: S.admin !== true })),
         h("div", { class: "panel-body" }, health?.realm ? h("p", {}, `Domain: ${health.realm}`) : null, h("p", {}, detail)));
 }
 
+/* Expected data mounts: the folders where data lives, each checked to be really mounted (and, optionally, to be the
+   filesystem type expected) before Storage Console offers it or makes home folders there. */
 function dataMountsPanel() {
+    const list = S.mounts;
+    const off = S.admin !== true || !list;
+    const save = async (next, message) => {
+        await NAS.saveDataMounts(next.filter(m => !m.invalid).map(({ path, type }) => ({ path, type })));
+        toast(message);
+        await load("mounts");
+    };
+    const status = m => m.invalid ? badge("Can't be read", "bad")
+        : m.mounted ? badge(`Mounted (${m.actual})`, "ok")
+            : m.actual ? badge(`${m.actual}, expected ${m.type}`, "bad")
+                : m.missing ? badge("Folder missing", "bad") : badge("Not mounted", "bad");
     return h("div", { class: "panel" },
-        h("div", { class: "panel-title" }, icon("folder"), "Expected data mounts"),
-        h("div", { class: "panel-body" }, errBanner("mounts"),
-            S.mounts?.length ? S.mounts.map(({ path, type, actual, mounted }) =>
-                h("div", {}, h("code", {}, path), " ", badge(mounted ? `Mounted (${actual})`
-                    : actual ? `Found ${actual}; expected ${type}` : "Not mounted", mounted ? "ok" : "bad")))
-                : helpText("No data mounts configured."),
-            helpText("Configured paths appear in folder pickers when mounted. Home-folder changes under these paths require the expected mount."),
-            btn("Configure data mounts", () => {
-                const form = { mounts: (S.mounts || []).map(({ path, type }) => type ? `${path} | ${type}` : path).join("\n") };
-                openModal({
-                    title: "Expected data mounts", saveLabel: "Save",
-                    render: () => h("div", { class: "form" }, field("Mounts", textareaIn(form, "mounts",
-                        { placeholder: "/srv/data | ext4\n/mnt/archive" }),
-                        helpText("One absolute mount path per line. Add | and a filesystem type to check for that type."))),
-                    onSave: async () => { await NAS.saveDataMounts(form.mounts); await load("mounts"); },
-                });
-            }, { disabled: S.admin !== true || !S.mounts || !!S.err.mounts })));
+        h("div", { class: "panel-title" }, icon("folder"), "Expected data mounts", h("span", { class: "spacer" }),
+            btn("Check again", () => load("mounts"), { ic: "refresh" }),
+            btn("Add data mount", () => dataMountModal(null, list || [], save), { kind: "primary", ic: "plus", disabled: off })),
+        errBanner("mounts"),
+        !list ? (S.err.mounts ? null : loading()) : list.length ? h("table", { class: "grid" },
+            h("thead", {}, h("tr", {}, h("th", {}, "Folder"), h("th", {}, "Expected type"), h("th", {}, "Status"), h("th", {}, "Disk"), h("th", {}, "Free"), h("th", {}))),
+            h("tbody", {}, list.map(m => h("tr", {},
+                h("td", {}, h("div", { class: "name mono" }, m.path), m.real ? h("div", { class: "sub" }, `Link to ${m.real}`) : null,
+                    m.invalid ? h("div", { class: "sub" }, "Not a valid line: remove it and add the mount again.") : null),
+                h("td", {}, m.type || h("span", { class: "muted" }, "Any")),
+                h("td", {}, status(m)),
+                h("td", { class: "mono" }, m.source || "—"),
+                h("td", {}, m.size ? `${fmtBytes(m.avail)} of ${fmtBytes(m.size)}` : "—"),
+                h("td", { class: "act" },
+                    m.invalid ? null : btn("Edit", () => dataMountModal(m, list, save), { disabled: off }),
+                    btn("Remove", () => confirmModal("Remove data mount", `Stop expecting ${m.path}? Its files aren't touched; it's no longer offered in folder pickers.`, "Remove",
+                        () => save(list.filter(x => x !== m), `Stopped expecting ${m.path}`)), { kind: "danger", disabled: off }))))))
+            : h("div", { class: "empty" }, "No data mounts yet. Add the folders where your data disks are mounted."),
+        h("div", { class: "panel-body" }, h("p", { class: "help" },
+            "Mounted ones appear in folder pickers. Home folders, shared folders and domain backups under them are only made while the mount is there, so nothing is written to the system disk by mistake.")));
+}
+
+async function dataMountModal(current, list, save) {
+    let found = [];
+    try { found = await NAS.listMountPoints() } catch (_) { /* typed by hand instead */ }
+    const taken = new Set(list.filter(m => m !== current).map(m => m.path));
+    const choices = found.filter(f => !taken.has(f.path));
+    const m = { path: current?.path || choices[0]?.path || "", type: current?.type ?? choices[0]?.type ?? "", pick: current ? "" : choices[0]?.path || "" };
+    const typeOf = path => found.find(f => f.path === path)?.type || "";
+    openModal({
+        title: current ? `Edit data mount – ${current.path}` : "Add data mount", saveLabel: current ? "Save" : "Add",
+        render: redraw => h("div", { class: "form" },
+            !current && choices.length ? field("Mounted now", selectIn(m, "pick", [...choices.map(f => [f.path, `${f.path} — ${f.type}, ${fmtBytes(f.size)} (${f.source})`]), ["", "Another folder…"]], () => {
+                if (m.pick) { m.path = m.pick; m.type = typeOf(m.pick) }
+                redraw();
+            })) : null,
+            current || !m.pick || !choices.length ? field("Folder", h("div", { class: "row" },
+                textIn(m, "path", { placeholder: "/srv/data1", spellcheck: "false" }),
+                btn("Browse…", () => browseFolder(m.path || "/", p => { m.path = p; m.type = m.type || typeOf(p); redraw() }))),
+                helpText("Where the disk is mounted, or a folder that must be on it.")) : null,
+            field("Expected type", selectIn(m, "type", [["", "Any filesystem"], ...[...new Set([typeOf(m.path), m.type, "zfs", "ext4", "xfs", "btrfs", "nfs4", "cifs"].filter(Boolean))].map(t => [t, t])]),
+                helpText("With a type, a different filesystem mounted there (or the bare folder) isn't accepted."))),
+        onSave: async () => {
+            const path = (m.path || "").trim().replace(/\/+$/, "");
+            if (!path.startsWith("/") || path === "") throw new Error("Choose the folder where the disk is mounted.");
+            if (taken.has(path)) throw new Error(`${path} is already in the list.`);
+            const entry = { path, type: m.type };
+            await save(current ? list.map(x => x === current ? entry : x) : [...list, entry], current ? `Data mount ${path} saved` : `Data mount ${path} added`);
+        },
+    });
 }
 
 const mountedPaths = () => S.err.mounts ? [] : (S.mounts || []).filter(m => m.mounted).map(m => m.path);

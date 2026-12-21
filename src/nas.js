@@ -42,7 +42,7 @@ const NAS = (() => {
     /* The root helper (cockpit-storage-console-runner): settings files, change records and a few checks.
        It ships beside this file and is installed as root when missing or out of date. */
     const RUNNER = "/usr/local/sbin/cockpit-storage-console-runner";
-    const RUNNER_VERSION = 7;
+    const RUNNER_VERSION = 10;
     const helper = async (args, opts = {}) => JSON.parse(await run([RUNNER, ...args], opts));
     let helperReady = null;
     function ensureHelper() {
@@ -145,13 +145,67 @@ const NAS = (() => {
         await ensureHelper();
         return helper(["directory-setup"], { input: JSON.stringify({ action, ...fields }) });
     }
+    /* Domain accounts and setup. Changes go through the change-record wrapper below, like local accounts. */
+    const createDirectoryUser = (name, { password, displayName = "", groups = [], mustChange = false }) =>
+        directory("create-user", { name, password, displayName, groups, mustChange });
+    const updateDirectoryUser = (name, fields) => directory("update-user", { name, ...fields });
+    const setDirectoryPassword = (name, password, mustChange = false) => directory("password", { name, password, mustChange });
+    const deleteDirectoryUser = name => directory("delete-user", { name });
+    const createDirectoryGroup = (name, members = [], fields = {}) => directory("create-group", { name, members, ...fields });
+    const setDirectoryGroupMembers = (name, members) => directory("set-members", { name, members });
+    const deleteDirectoryGroup = name => directory("delete-group", { name });
+    async function importDirectoryUsers(rows) {
+        const results = [];
+        for (const row of rows) {
+            if (row.status !== "ready") { results.push(row); continue }
+            try {
+                await directory("import-user", { name: row.name, groups: row.groups });
+                results.push({ ...row, status: "created", reason: "Disabled until a password is set and sign-in is allowed" });
+            } catch (e) { results.push({ ...row, status: "failed", reason: e.message }) }
+        }
+        return results;
+    }
+    const directoryCall = (command, action, fields = {}) => ensureHelper().then(() => helper([command], { input: JSON.stringify({ action, ...fields }) }));
+    const directoryDns = (action, fields) => directoryCall("directory-dns", action, fields);
+    const directoryGpo = (action, fields) => directoryCall("directory-gpo", action, fields);
+    const directoryDc = (action, fields) => directoryCall("directory-dc", action, fields);
+    // Changes, recorded below like every other change.
+    const unlockDirectoryUser = name => directory("unlock", { name });
+    const makeDirectoryHome = name => directory("make-home", { name });
+    const createOu = fields => directory("create-ou", fields);
+    const updateOu = (dn, fields) => directory("update-ou", { dn, ...fields });
+    const deleteOu = dn => directory("delete-ou", { dn });
+    const moveDirectoryObject = (name, ou) => directory("move", { name, ou });
+    const updateDirectoryGroup = (name, fields) => directory("update-group", { name, ...fields });
+    const createComputer = fields => directory("create-computer", fields);
+    const changeComputer = (name, action) => directory(`${action}-computer`, { name });
+    const savePasswordPolicy = policy => directory("password-policy", { policy });
+    const assignUnixIds = () => directory("assign-unix-ids");
+    const saveDirectorySettings = settings => directoryDc("settings", { settings });
+    const changeDnsRecord = (action, fields) => directoryDns(action, fields);
+    const changeDnsZone = (action, zone) => directoryDns(action, { zone });
+    const changePolicy = (action, fields) => directoryGpo(action, fields);
+    const backupDomain = () => directoryDc("backup");
+    const deleteDomainBackup = name => directoryDc("delete-backup", { name });
+    const restoreDomain = fields => directoryDc("restore", fields);
+    const replicateNow = () => directoryDc("replicate");
+    const fixSysvol = () => directoryDc("fix-sysvol");
+    const repairReplication = (action, fields = {}) => directoryDc(action, fields);
+    const demoteController = fields => directoryDc("demote", fields);
+    const removeDomain = fields => directoryDc("remove-domain", fields);
+    const joinDomainController = fields => directorySetup("join-dc", { ...fields, confirm: true });
+    const joinDomainMember = fields => directorySetup("join-member", { ...fields, confirm: true });
+    const leaveDomain = fields => directorySetup("leave", fields);
+    const installDirectory = () => directorySetup("install");
+    const uninstallDirectory = () => directorySetup("uninstall", { confirm: true });
+    const provisionDirectory = fields => directorySetup("provision", { ...fields, confirm: true });
     async function parseUsersCsv(text) {
         await ensureHelper();
         return (await helper(["users-csv"], { input: text })).users;
     }
     async function shareDirectory() {
         const dc = await isDomainController();
-        if (dc) return directory("list");
+        if (dc) { const list = await directory("list"); return { ...list, groups: list.groups.map(group => group.name) } }
         const domain = (await tryRun(["wbinfo", "--own-domain"], { admin: false })).trim();
         const role = (await tryRun(["testparm", "-s", "--parameter-name=server role"], { admin: false })).trim();
         if (!domain || role !== "member server") return null;
@@ -1408,6 +1462,20 @@ const NAS = (() => {
 
     const configuredDataMounts = async () => parseDataMounts(await readFile(DATA_MOUNTS_FILE));
 
+    /* Mounted filesystems that could hold data: real ones, not the system's own or pseudo filesystems. */
+    const PSEUDO_FS = /^(proc|sysfs|tmpfs|devtmpfs|devpts|cgroup2?|mqueue|securityfs|debugfs|tracefs|pstore|bpf|autofs|hugetlbfs|configfs|ramfs|nsfs|binfmt_misc|squashfs|fusectl|efivarfs|rpc_pipefs|nfsd|overlay|fuse\.lxcfs|fuse\.portal|fuse\.gvfsd-fuse)$/;
+    const SYSTEM_MOUNTS = /^\/(boot(\/.*)?|proc(\/.*)?|sys(\/.*)?|dev(\/.*)?|run(\/.*)?|snap\/.*|var\/lib\/(docker|containers|snapd)\/.*|etc\/.*)$/;
+    const unescapeMount = text => text.replace(/\\x([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+    async function listMountPoints() {
+        const out = await tryRun(["findmnt", "-rn", "-b", "-o", "TARGET,FSTYPE,SOURCE,SIZE,AVAIL"], { admin: false });
+        return out.split("\n").filter(Boolean).map(line => {
+            const [target, type, source, size, avail] = line.split(" ").map(unescapeMount);
+            return { path: target, type, source, size: Number(size) || 0, avail: Number(avail) || 0 };
+        }).filter(m => m.path !== "/" && !PSEUDO_FS.test(m.type) && !SYSTEM_MOUNTS.test(m.path))
+            .filter((m, i, all) => all.findIndex(x => x.path === m.path) === i)
+            .sort((a, b) => a.path.localeCompare(b.path));
+    }
+
     /* Home folders may be created under the system's own home base (from useradd's
        defaults) and under the configured data mounts. No folder is built in. */
     async function homeBases() {
@@ -1435,15 +1503,30 @@ const NAS = (() => {
         }
     }
 
+    /* The configured mounts with what's there now. A path given through a link is checked where the link points.
+       A line that can't be read is shown as such, so the list can still be fixed from the page. */
     async function loadDataMounts() {
-        return Promise.all([...await configuredDataMounts()].map(async ([path, type]) => {
-            const actual = await mountType(path);
-            return { path, type, actual, mounted: !!actual && (!type || actual === type) };
+        const text = await readFile(DATA_MOUNTS_FILE) || "";
+        const entries = [];
+        for (const line of text.split("\n")) {
+            if (!line.trim() || line.trimStart().startsWith("#")) continue;
+            try { entries.push(...parseDataMounts(line)) } catch (_) { entries.push([line.trim(), "", true]) }
+        }
+        const mounts = await listMountPoints();
+        return Promise.all(entries.map(async ([path, type, invalid]) => {
+            if (invalid) return { path, type: "", actual: "", mounted: false, invalid: true };
+            const real = (await tryRun(["realpath", "-e", "--", path], { admin: false })).trim() || path;
+            const actual = await mountType(real);
+            const info = mounts.find(m => m.path === real) || {};
+            return { path, type, actual, real: real !== path ? real : "", mounted: !!actual && (!type || actual === type),
+                missing: !(await run(["test", "-d", path], { admin: false }).then(() => true, () => false)),
+                source: info.source || "", size: info.size || 0, avail: info.avail || 0 };
         }));
     }
 
-    async function saveDataMounts(text) {
-        const mounts = parseDataMounts(text);
+    async function saveDataMounts(list) {
+        // A list of { path, type }, or the text of the settings file as before.
+        const mounts = parseDataMounts(Array.isArray(list) ? list.map(m => m.type ? `${m.path} | ${m.type}` : m.path).join("\n") : list);
         const content = [...mounts].map(([path, type]) => type ? `${path} | ${type}` : path).join("\n");
         await ensureHelper();
         await run([RUNNER, "write-setting", "data-mounts"], { input: `# Storage Console expected data mounts\n${content}\n` });
@@ -1679,12 +1762,39 @@ const NAS = (() => {
         saveSmbSigning: () => "changed SMB signing", saveHealthFeed: () => "set the host health report file",
         saveDataMounts: () => "changed the expected data mounts", installDependency: a => `installed ${who(a) || "a package"}`,
         importUsers: () => "imported users",
+        createDirectoryUser: a => `created domain user ${who(a)}`, updateDirectoryUser: a => `changed domain user ${who(a)}`,
+        setDirectoryPassword: a => `set the domain password of ${who(a)}`, deleteDirectoryUser: a => `deleted domain user ${who(a)}`,
+        createDirectoryGroup: a => `created domain group ${who(a)}`, setDirectoryGroupMembers: a => `changed the members of domain group ${who(a)}`,
+        deleteDirectoryGroup: a => `deleted domain group ${who(a)}`, importDirectoryUsers: () => "imported domain users",
+        installDirectory: () => "installed Samba AD", uninstallDirectory: () => "removed Samba AD",
+        provisionDirectory: a => `created Active Directory domain ${a?.realm || ""}`,
+        unlockDirectoryUser: a => `unlocked domain user ${who(a)}`, makeDirectoryHome: a => `made the home folder of domain user ${who(a)}`,
+        createOu: a => `created organisational unit ${who(a)}`, updateOu: a => `changed organisational unit ${String(a).split(",")[0].slice(3)}`,
+        deleteOu: a => `deleted organisational unit ${String(a).split(",")[0].slice(3)}`,
+        moveDirectoryObject: (a, ou) => `moved ${who(a)} to ${String(ou || "").split(",")[0].replace(/^(OU|CN)=/, "")}`,
+        updateDirectoryGroup: a => `changed domain group ${who(a)}`, createComputer: a => `created computer account ${who(a)}`,
+        changeComputer: (a, action) => `${{ enable: "enabled", disable: "disabled", reset: "reset", delete: "deleted" }[action] || action} computer ${who(a)}`,
+        savePasswordPolicy: () => "changed the domain password policy", assignUnixIds: () => "gave domain accounts Unix IDs",
+        saveDirectorySettings: () => "changed the Active Directory settings",
+        changeDnsRecord: (action, a) => `${{ "add-record": "added", "update-record": "changed", "delete-record": "deleted" }[action] || action} DNS record ${a?.name || ""} ${a?.type || ""} in ${a?.zone || ""}`,
+        changeDnsZone: (action, zone) => `${action === "create-zone" ? "created" : "deleted"} DNS zone ${zone}`,
+        changePolicy: (action, a) => `${{ create: "created", rename: "renamed", delete: "deleted", link: "linked", unlink: "unlinked", "add-drive": "added a drive map to", "remove-drive": "removed a drive map from", backup: "backed up" }[action] || action} group policy ${a?.name || a?.guid || ""}`,
+        backupDomain: () => "backed up the Active Directory domain", deleteDomainBackup: a => `deleted domain backup ${who(a)}`,
+        restoreDomain: a => `restored the Active Directory domain from ${a?.name || "a backup"}`, replicateNow: () => "replicated the domain now",
+        fixSysvol: () => "reset SYSVOL permissions",
+        repairReplication: (action, a) => ({ replicate: `replicated now${a?.full ? " (full resync)" : ""} from ${a?.peer || "every controller"}`,
+            push: `pushed changes to ${a?.peer || "every controller"}`, kcc: "recalculated the replication links", "dns-register": "re-registered this controller's DNS records",
+            "dbcheck-fix": "fixed directory database errors", "sysvol-sync": `copied SYSVOL from ${a?.peer || "the PDC emulator"}`,
+            "fsmo-transfer": "took over the domain's roles", "fsmo-seize": `seized the roles held by ${a?.holder || ""}`,
+            "remove-dead": `removed dead domain controller ${a?.peer || ""}` }[action] || action), demoteController: () => "demoted this domain controller",
+        removeDomain: () => "removed the Active Directory domain", joinDomainController: a => `joined ${a?.realm || "a domain"} as a domain controller`,
+        joinDomainMember: a => `joined ${a?.realm || "a domain"} as a member`, leaveDomain: () => "left the domain",
     };
     /* Details for a record: the arguments, without anything secret. */
     const SECRET = /pass(word)?|secret|token|key/i;
     const describeArgs = args => (JSON.stringify(args, (k, v) => SECRET.test(k) ? undefined : v, 2) || "").slice(0, 8000);
     const recorded = (name, fn) => async (...args) => {
-        const details = /Password$/.test(name) ? "" : describeArgs(args);
+        const details = /Password$/.test(name) ? describeArgs(args.slice(0, 1)) : describeArgs(args);
         try {
             const result = await fn(...args);
             void recordChange(CHANGES[name](...args).trim(), details);
@@ -1694,7 +1804,12 @@ const NAS = (() => {
             throw e;
         }
     };
-    const RECORDED = { createUser, updateUser, deleteUser, setLinuxPassword, setSambaPassword, setSambaEnabled, createGroup, setGroupMembers, deleteGroup, saveShare, deleteShare, saveNfs, switchNfs, serviceAction, installService, saveBinding, saveSmbProtocol, saveSmbSigning, saveHealthFeed, saveDataMounts, installDependency, importUsers };
+    const RECORDED = { createUser, updateUser, deleteUser, setLinuxPassword, setSambaPassword, setSambaEnabled, createGroup, setGroupMembers, deleteGroup, saveShare, deleteShare, saveNfs, switchNfs, serviceAction, installService, saveBinding, saveSmbProtocol, saveSmbSigning, saveHealthFeed, saveDataMounts, installDependency, importUsers,
+        createDirectoryUser, updateDirectoryUser, setDirectoryPassword, deleteDirectoryUser, createDirectoryGroup, setDirectoryGroupMembers,
+        deleteDirectoryGroup, importDirectoryUsers, installDirectory, uninstallDirectory, provisionDirectory,
+        unlockDirectoryUser, makeDirectoryHome, createOu, updateOu, deleteOu, moveDirectoryObject, updateDirectoryGroup, createComputer,
+        changeComputer, savePasswordPolicy, assignUnixIds, saveDirectorySettings, changeDnsRecord, changeDnsZone, changePolicy, backupDomain,
+        deleteDomainBackup, restoreDomain, replicateNow, fixSysvol, repairReplication, demoteController, removeDomain, joinDomainController, joinDomainMember, leaveDomain };
     const R = Object.fromEntries(Object.entries(RECORDED).map(([name, fn]) => [name, recorded(name, fn)]));
 
     return {
@@ -1709,7 +1824,7 @@ const NAS = (() => {
         listDirs, loadHostHealth, healthFeedPath, saveHealthFeed, homeBases, loadChassis, folderPermissions, loadDataMounts, saveDataMounts,
         loadDependencies, installDependency, latestGithubRelease, compareRelease, updateScheduleStatus, saveUpdateSchedule,
         exportUsers, exportShares, validateUserImport, previewUserImport, importUsers,
-        ensureHelper, recordChange, changes, change, about,
+        ensureHelper, recordChange, changes, change, about, directoryDns, directoryGpo, directoryDc, listMountPoints,
         ...R,
     };
 })();

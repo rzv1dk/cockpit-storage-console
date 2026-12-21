@@ -6,7 +6,7 @@ const reject=code=>Promise.reject({exit_status:code,message:`exit ${code}`});
 const cockpit={
     spawn(argv, opts) {
         if(argv[0]==="/usr/local/sbin/cockpit-storage-console-runner") {
-            if(argv[1]==="version") return Promise.resolve(JSON.stringify({version:7}));
+            if(argv[1]==="version") return Promise.resolve(JSON.stringify({version:10}));
             if(argv[1]==="exec") { let done; const p=new Promise(r=>{done=r}); p.input=data=>{const q=JSON.parse(data); const inner=cockpit.spawn(q.argv,opts); if(q.input!==undefined&&inner.input) inner.input(q.input); done(inner)}; return p }
             if(argv[1]==="make-home") { calls.push(["make-home",...argv.slice(2)]); return Promise.resolve(JSON.stringify({made:argv[2]})) }
             const r=Promise.resolve(JSON.stringify({done:[]})); r.input=()=>{}; return r;
@@ -31,7 +31,7 @@ const cockpit={
 class N { constructor(tag){this.tag=tag;this.children=[];this.events={};this.classList={toggle(){}}} append(...xs){this.children.push(...xs)} setAttribute(k,v){this[k]=v} addEventListener(k,v){this.events[k]=v} }
 const document={createElement:t=>new N(t),createElementNS:(_,t)=>new N(t),createTextNode:t=>String(t),addEventListener(){},querySelector(){return null}};
 const ctx=vm.createContext({cockpit,document,Node:N,console,location:{hostname:"test"},setTimeout,clearTimeout});
-vm.runInContext(["src/nas.js",...["app.js", "pages-system.js", "pages-users.js", "pages-shares.js", "pages-services.js", "boot.js"].map(f=>`src/${f}`)].map(f=>fs.readFileSync(path.join(root,f),"utf8")).join("\n"),ctx);
+vm.runInContext(["src/nas.js",...["app.js", "pages-system.js", "pages-users.js", "pages-shares.js", "pages-services.js", "pages-domain.js", "boot.js"].map(f=>`src/${f}`)].map(f=>fs.readFileSync(path.join(root,f),"utf8")).join("\n"),ctx);
 const NAS=vm.runInContext("NAS",ctx);
 const users=[
     {name:"existing",uid:1001,gid:1001,fullname:"Existing",home:"/home/existing",shell:"/bin/bash",groups:["sudo"],smb:"enabled",password:"NEVER_EXPORT"},
