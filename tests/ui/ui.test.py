@@ -78,7 +78,8 @@ window.baseStub = (argv, input) => {
     if (cmd === "curl") return argv[argv.length - 1].includes("api.github.com") ? JSON.stringify({tag_name: "v0.1.0"}) : "9.9.9\n";
     if (cmd === "test" && a2 === "/usr/local/sbin/cockpit-plugins-update") return "";
     if (cmd === "/usr/local/sbin/cockpit-storage-console-runner") {
-        if (a1 === "version") return JSON.stringify({version: window.stubHelperVersion || 11});
+        if (a1 === "version") return JSON.stringify({version: window.stubHelperVersion || 12});
+        if (a1 === "role") return JSON.stringify({role: window.stubDC ? "active directory domain controller" : "standalone server"});
         if (a1 === "directory-setup") {
             const action = JSON.parse(input).action;
             if (action === "status") return JSON.stringify(window.stubDC ? {installed: true, role: "active directory domain controller", hostname: "nas"}
@@ -152,7 +153,9 @@ window.baseStub = (argv, input) => {
     if (cmd === "ls" && a2 === "/sys/class/net") return "lo\neth0\n";
     if (cmd === "ip" && a1 === "-j") return JSON.stringify([{ ifname: "lo" },
         { ifname: "eth0", addr_info: [{ family: "inet", local: "192.0.2.13", prefixlen: 24 }] }]);
-    if (cmd === "testparm") return window.stubDC && argv.includes("--parameter-name=server role") ? "active directory domain controller\n" : "";
+    // On a domain controller, testparm as the signed-in account fails (as it does on some real ones): the page must
+    // ask the root helper instead.
+    if (cmd === "testparm") return window.stubDC ? { fail: "Can't load /etc/samba/smb.conf - run testparm to debug it", status: 1 } : "";
     if (cmd === "python3" && argv.includes("-c")) return JSON.stringify(window.stubChassis || null);
     if (cmd === "test" && a1 === "-x") return { fail: "missing", status: 1 };
     if (cmd === "command" || cmd === "sh") return "";

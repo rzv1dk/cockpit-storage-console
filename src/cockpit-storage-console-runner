@@ -2,7 +2,7 @@
 # cockpit-storage-console-runner: Storage Console's root helper. Keeps its settings files and change
 # records, and answers the few checks the page used to make with a shell. Installed by the page (and
 # by the installers) as /usr/local/sbin/cockpit-storage-console-runner; changes here are overwritten.
-# version: 11
+# version: 12
 """Commands (JSON on standard output, errors on standard error with exit status 1):
   version | about | migrate
   record                 a change record, as JSON on standard input: {"action", "details", "status", "error"}
@@ -23,6 +23,7 @@
                                unlock, make-home, delete-user, create-group, update-group, set-members, members,
                                delete-group, create-ou, update-ou, delete-ou, move, create-computer, enable-computer,
                                disable-computer, reset-computer, delete-computer, password-policy, assign-unix-ids)
+  role                         this server's Samba role (as root, so it works whatever can read Samba's files)
   directory-setup              Samba AD roles; request as JSON on standard input (status, health, checks, install,
                                uninstall, provision, join-dc, join-member, leave)
   directory-dns                the domain's DNS (zones, records, create-zone, delete-zone, add-record, update-record,
@@ -57,7 +58,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = 11
+VERSION = 12
 RUNNER = "/usr/local/sbin/cockpit-storage-console-runner"
 PREFIX = "" if os.path.realpath(sys.argv[0]) == RUNNER else os.environ.get("COCKPIT_STORAGE_CONSOLE_TEST_ROOT", "")
 P = lambda path: Path(PREFIX + path)  # noqa: E731
@@ -2308,6 +2309,8 @@ def main(args):
         return directory_accounts(json.loads(sys.stdin.read(65536) or "{}"))
     if args == ["directory-setup"]:
         return directory_setup(json.loads(sys.stdin.read(65536) or "{}"))
+    if args == ["role"]:
+        return {"role": ad_role()}
     if args == ["directory-dns"]:
         return directory_dns(json.loads(sys.stdin.read(65536) or "{}"))
     if args == ["directory-gpo"]:

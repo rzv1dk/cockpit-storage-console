@@ -42,7 +42,7 @@ const NAS = (() => {
     /* The root helper (cockpit-storage-console-runner): settings files, change records and a few checks.
        It ships beside this file and is installed as root when missing or out of date. */
     const RUNNER = "/usr/local/sbin/cockpit-storage-console-runner";
-    const RUNNER_VERSION = 11;
+    const RUNNER_VERSION = 12;
     const helper = async (args, opts = {}) => JSON.parse(await run([RUNNER, ...args], opts));
     let helperReady = null;
     /* The helper is backward compatible: one at least as new as this page is used as it is. After an update, a page
@@ -145,8 +145,15 @@ const NAS = (() => {
 
     /* ---------- users & groups ---------- */
 
-    const isDomainController = async () =>
-        (await tryRun(["testparm", "-s", "--parameter-name=server role"], { admin: false })).trim() === "active directory domain controller";
+    /* Asked of the root helper: testparm run as the signed-in account can fail on a domain controller (its files
+       aren't all readable by other accounts), which made the page treat the controller as a standalone server.
+       Without administrative access, testparm as the account is the fallback. */
+    async function serverRole() {
+        const asRoot = await ensureHelper().then(() => helper(["role"])).then(r => r.role, () => null);
+        if (asRoot !== null) return asRoot;
+        return (await tryRun(["testparm", "-s", "--parameter-name=server role"], { admin: false })).trim();
+    }
+    const isDomainController = async () => (await serverRole()) === "active directory domain controller";
 
     async function directory(action, fields = {}) {
         await ensureHelper();
@@ -218,7 +225,7 @@ const NAS = (() => {
         const dc = await isDomainController();
         if (dc) { const list = await directory("list"); return { ...list, groups: list.groups.map(group => group.name) } }
         const domain = (await tryRun(["wbinfo", "--own-domain"], { admin: false })).trim();
-        const role = (await tryRun(["testparm", "-s", "--parameter-name=server role"], { admin: false })).trim();
+        const role = await serverRole();
         if (!domain || role !== "member server") return null;
         const [users, groups] = await Promise.all(["-u", "-g"].map(flag => run(["wbinfo", flag], { admin: false })));
         const accounts = text => text.trim().split("\n").filter(Boolean).map(name =>
