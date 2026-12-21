@@ -2,7 +2,7 @@
 # cockpit-storage-console-runner: Storage Console's root helper. Keeps its settings files and change
 # records, and answers the few checks the page used to make with a shell. Installed by the page (and
 # by the installers) as /usr/local/sbin/cockpit-storage-console-runner; changes here are overwritten.
-# version: 10
+# version: 11
 """Commands (JSON on standard output, errors on standard error with exit status 1):
   version | about | migrate
   record                 a change record, as JSON on standard input: {"action", "details", "status", "error"}
@@ -31,7 +31,7 @@
   directory-dc                 controllers and their care (controllers, backup, backups, delete-backup, restore,
                                fix-sysvol, demote, remove-domain, settings, get-settings) and replication repair
                                (sync-status, replicate, push, kcc, dns-register, dbcheck-fix, sysvol-sync, fsmo-transfer,
-                               fsmo-seize, remove-dead)
+                               fsmo-move, fsmo-seize, remove-dead)
   directory-check              run by cockpit-storage-console-ad-check.timer: alerts through cockpit-notify
   directory-backup             run by cockpit-storage-console-ad-backup.timer: an offline backup of the domain
   users-csv                    parse a user CSV (username, groups, uid, full_name, home) from standard input
@@ -57,7 +57,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = 10
+VERSION = 11
 RUNNER = "/usr/local/sbin/cockpit-storage-console-runner"
 PREFIX = "" if os.path.realpath(sys.argv[0]) == RUNNER else os.environ.get("COCKPIT_STORAGE_CONSOLE_TEST_ROOT", "")
 P = lambda path: Path(PREFIX + path)  # noqa: E731
@@ -1911,7 +1911,7 @@ def directory_dc(request):
     if action == "controllers":
         return {"controllers": controllers(db), **replication_status()}
     if action in ("sync-status", "replicate", "push", "kcc", "dns-register", "dbcheck-fix", "sysvol-sync", "fsmo-transfer",
-                  "fsmo-seize", "remove-dead"):
+                  "fsmo-move", "fsmo-seize", "remove-dead"):
         return directory_sync(db, action, request)
     if action == "backup":
         return {"ok": True, "backup": backup_domain()}
@@ -1983,6 +1983,10 @@ SYNC_HINTS = [
     (r"WERR_BAD_NET_RESP|WERR_GEN_FAILURE|replPropertyMetaData|CNF:",
      "Conflicting copies of an object (often a DNS record both controllers made) stop this partition. Use Full resync from that controller."),
 ]
+
+
+ROLE_LABELS = {"schema": "Schema master", "naming": "Domain naming master", "pdc": "PDC emulator", "rid": "RID master",
+               "infrastructure": "Infrastructure master", "domaindns": "Domain DNS zones master", "forestdns": "Forest DNS zones master"}
 
 
 def sync_hint(message):
@@ -2154,13 +2158,45 @@ def directory_sync(db, action, request):
         user, password = ad_admin(request)
         ad_with_password(["samba-tool", "fsmo", "transfer", "--role=all", "-U", user], password, timeout=300)
         return {"ok": True, "roles": fsmo_roles()}
+    if action == "fsmo-move":
+        # Move chosen roles to a chosen controller: samba-tool transfers a role to the controller it's connected to,
+        # which asks the current holder for it. Both must be running.
+        target = next((c for c in known if c["name"].casefold() == str(request.get("target")).casefold()), None)
+        roles = request.get("roles")
+        if not target:
+            fail("Choose the controller to move the roles to.")
+        if not isinstance(roles, list) or not roles or any(role not in FSMO_ROLES.values() for role in roles):
+            fail("Choose the roles to move.")
+        user, password = ad_admin(request)
+        if not target["self"]:
+            try:
+                socket.gethostbyname(target["dns"] or target["name"])
+            except OSError:
+                fail(f"{target['name']}'s name doesn't resolve from this server. Use Add its address first.")
+        current = fsmo_roles()
+        moved = []
+        for role in dict.fromkeys(roles):
+            if current.get(role, "").casefold() == target["name"].casefold():
+                continue
+            try:
+                ad_with_password(["samba-tool", "fsmo", "transfer", f"--role={role}", "-U", user,
+                                  "-H", f"ldap://{target['dns'] or target['name']}"], password, timeout=300)
+            except ValueError as error:
+                message = "\n".join(line for line in str(error).splitlines() if "passwords on command line" not in line)
+                fail(f"{ROLE_LABELS.get(role, role)} didn't move{f' ({len(moved)} moved before it)' if moved else ''}: "
+                     f"{message.strip()[-500:]} {sync_hint(message)}".strip())
+            moved.append(role)
+        return {"ok": True, "moved": moved, "roles": fsmo_roles()}
     if action == "fsmo-seize":
         holder = request.get("holder")
         roles = fsmo_roles()
         if request.get("confirm") != holder or not holder or holder.casefold() == me.casefold() or holder not in roles.values():
             fail("Type the name of the controller that holds the roles to confirm.")
+        chosen = request.get("roles")
+        if chosen is not None and (not isinstance(chosen, list) or any(role not in FSMO_ROLES.values() for role in chosen)):
+            fail("Choose the roles to seize.")
         for role, owner in roles.items():
-            if owner.casefold() == holder.casefold():
+            if owner.casefold() == holder.casefold() and (chosen is None or role in chosen):
                 ad_command(["samba-tool", "fsmo", "seize", f"--role={role}", "--force"], text="y\n", timeout=300)
         return {"ok": True, "roles": fsmo_roles()}
     if action == "remove-dead":

@@ -183,15 +183,70 @@ function controllersPanel() {
                         () => repair("dbcheck-fix", {}, "Database checked and fixed")), { disabled: off }),
                     peers.length && pdc && pdc !== info.self ? btn(`Copy SYSVOL from ${pdc}`, () => sysvolModal(pdc), { disabled: off }) : null),
                 peers.length ? h("div", { class: "row mt" },
-                    Object.values(roles).some(owner => owner !== info.self) ? btn("Take over roles…", () => adminModal("Take over the domain's roles",
-                        "Move every role (PDC emulator, RID master and the rest) to this controller, from the controllers that hold them now. They must be running.",
-                        "Take over", fields => NAS.repairReplication("fsmo-transfer", fields), "Roles moved to this controller"), { disabled: off }) : null,
-                    [...new Set(Object.values(roles))].filter(owner => owner !== info.self).map(owner => btn(`Seize roles from ${owner}…`, () => typedModal(`Seize roles from ${owner}`,
-                        `Only when ${owner} is gone for good: this controller takes its roles without asking it. Never start ${owner} again afterwards.`, owner, "Seize",
-                        confirm => repair("fsmo-seize", { holder: owner, confirm }, `Seized the roles of ${owner}`)), { kind: "danger", disabled: off })),
+                    btn("Move roles…", () => moveRolesModal(info), { disabled: off }),
+                    [...new Set(Object.values(roles))].filter(owner => owner !== info.self).map(owner => btn(`Seize roles from ${owner}…`, () => seizeRolesModal(info, owner),
+                        { kind: "danger", disabled: off })),
                     peers.filter(p => !Object.values(roles).includes(p.name)).map(p => btn(`Remove ${p.name}…`, () => typedModal(`Remove dead controller ${p.name}`,
                         `Only for a controller that's gone for good and won't come back: its records are removed from the domain. To retire a working controller, demote it on its own Domain page instead.`,
                         p.name, "Remove", confirm => repair("remove-dead", { peer: p.name, confirm }, `Removed ${p.name} from the domain`)), { kind: "danger", disabled: off }))) : null)]);
+}
+
+const ROLE_HELP = { pdc: "Time, password changes and Group Policy editing", rid: "Hands out ID ranges for new accounts",
+    infrastructure: "Keeps references to other domains up to date", schema: "The only place the schema can change",
+    naming: "Adds and removes domains in the forest", domaindns: "The domain's DNS zones", forestdns: "The forest's DNS zones" };
+
+/* Move each role to a chosen controller. Both the holder and the new controller must be running. */
+function moveRolesModal(info) {
+    const roles = info.roles || {};
+    const m = { to: Object.fromEntries(Object.entries(roles).map(([r, owner]) => [r, owner])), adminUser: "Administrator", adminPassword: "" };
+    const names = info.controllers.map(c => [c.name, c.self ? `${c.name} (this server)` : c.name]);
+    openModal({
+        title: "Move domain roles", saveLabel: "Move",
+        render: redraw => h("div", { class: "form" },
+            h("p", { class: "full help" }, "Choose which controller holds each role. The controller holding a role now, and the one it moves to, must both be running; for a controller that's gone, use Seize instead."),
+            h("div", { class: "full" }, h("table", { class: "grid" },
+                h("thead", {}, h("tr", {}, h("th", {}, "Role"), h("th", {}, "Held by"), h("th", {}, "Move to"))),
+                h("tbody", {}, Object.entries(roles).map(([r, owner]) => h("tr", {},
+                    h("td", {}, h("div", { class: "name" }, ROLE_NAMES[r] || r), h("div", { class: "sub" }, ROLE_HELP[r] || "")),
+                    h("td", {}, owner),
+                    h("td", {}, selectIn(m.to, r, names, redraw))))))),
+            h("div", { class: "full row" },
+                btn("All to this server", () => { for (const r of Object.keys(roles)) m.to[r] = info.self; redraw() }),
+                ...info.controllers.filter(c => !c.self).map(c => btn(`All to ${c.name}`, () => { for (const r of Object.keys(roles)) m.to[r] = c.name; redraw() }))),
+            field("Domain administrator", textIn(m, "adminUser", { autocomplete: "off" })),
+            field("Password", h("input", { type: "password", autocomplete: "current-password", oninput: e => { m.adminPassword = e.target.value } }),
+                helpText("Used for this move only. Never recorded."))),
+        onSave: async () => {
+            const byTarget = {};
+            for (const [r, target] of Object.entries(m.to)) if (target !== roles[r]) (byTarget[target] = byTarget[target] || []).push(r);
+            if (!Object.keys(byTarget).length) throw new Error("Choose a new controller for at least one role.");
+            for (const [target, list] of Object.entries(byTarget))
+                await NAS.repairReplication("fsmo-move", { target, roles: list, adminUser: m.adminUser, adminPassword: m.adminPassword });
+            toast(Object.entries(byTarget).map(([t, list]) => `${list.map(r => ROLE_NAMES[r] || r).join(", ")} moved to ${t}`).join("; "));
+            await loadDomainPage();
+        },
+    });
+}
+
+/* Take roles from a controller that's gone for good, without asking it. */
+function seizeRolesModal(info, owner) {
+    const held = Object.entries(info.roles || {}).filter(([, o]) => o === owner).map(([r]) => r);
+    const m = { roles: new Set(held), confirm: "" };
+    openModal({
+        title: `Seize roles from ${owner}`, saveLabel: "Seize", kind: "danger solid",
+        render: () => h("div", { class: "form" },
+            h("div", { class: "full banner bad" }, icon("warn"), h("div", { class: "txt" },
+                `Only when ${owner} is gone for good: ${info.self} takes these roles without asking it. Never start ${owner} again afterwards; remove it from the domain instead.`)),
+            field("Roles", h("div", { class: "checks" }, held.map(r => h("label", { class: "check" },
+                h("input", { type: "checkbox", checked: m.roles.has(r), onchange: e => e.target.checked ? m.roles.add(r) : m.roles.delete(r) }), ROLE_NAMES[r] || r)))),
+            field(`Type ${owner}`, textIn(m, "confirm", { placeholder: owner, spellcheck: "false" }))),
+        onSave: async () => {
+            if (!m.roles.size) throw new Error("Choose the roles to seize.");
+            await NAS.repairReplication("fsmo-seize", { holder: owner, confirm: m.confirm, roles: [...m.roles] });
+            toast(`${info.self} now holds ${[...m.roles].map(r => ROLE_NAMES[r] || r).join(", ")}`);
+            await loadDomainPage();
+        },
+    });
 }
 
 function peerAddressModal(c) {

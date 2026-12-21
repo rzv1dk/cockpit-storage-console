@@ -42,7 +42,7 @@ const NAS = (() => {
     /* The root helper (cockpit-storage-console-runner): settings files, change records and a few checks.
        It ships beside this file and is installed as root when missing or out of date. */
     const RUNNER = "/usr/local/sbin/cockpit-storage-console-runner";
-    const RUNNER_VERSION = 10;
+    const RUNNER_VERSION = 11;
     const helper = async (args, opts = {}) => JSON.parse(await run([RUNNER, ...args], opts));
     let helperReady = null;
     function ensureHelper() {
@@ -1785,7 +1785,8 @@ const NAS = (() => {
         repairReplication: (action, a) => ({ replicate: `replicated now${a?.full ? " (full resync)" : ""} from ${a?.peer || "every controller"}`,
             push: `pushed changes to ${a?.peer || "every controller"}`, kcc: "recalculated the replication links", "dns-register": "re-registered this controller's DNS records",
             "dbcheck-fix": "fixed directory database errors", "sysvol-sync": `copied SYSVOL from ${a?.peer || "the PDC emulator"}`,
-            "fsmo-transfer": "took over the domain's roles", "fsmo-seize": `seized the roles held by ${a?.holder || ""}`,
+            "fsmo-transfer": "took over the domain's roles", "fsmo-move": `moved ${(a?.roles || []).join(", ")} to ${a?.target || ""}`,
+            "fsmo-seize": `seized ${(a?.roles || ["the roles"]).join(", ")} held by ${a?.holder || ""}`,
             "remove-dead": `removed dead domain controller ${a?.peer || ""}` }[action] || action), demoteController: () => "demoted this domain controller",
         removeDomain: () => "removed the Active Directory domain", joinDomainController: a => `joined ${a?.realm || "a domain"} as a domain controller`,
         joinDomainMember: a => `joined ${a?.realm || "a domain"} as a member`, leaveDomain: () => "left the domain",

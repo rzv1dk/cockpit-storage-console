@@ -278,6 +278,13 @@ if running:
     checks = {c["id"]: c for c in call("directory-setup", {"action": "checks"})["checks"]}
     assert {"service", "time", "database", "sysvol", "dns", "replication", "certificate", "lockouts"} <= set(checks), checks
     assert checks["database"]["state"] == "ok" and checks["dns"]["state"] == "ok", checks
+# Moving roles: checked before anything is asked of Samba; moving to the controller that holds them moves nothing.
+me = call("directory-dc", {"action": "controllers"})["controllers"][0]["name"]
+call_refused("directory-dc", {"action": "fsmo-move", "target": "NOPE", "roles": ["pdc"], "adminPassword": PASSWORD}, "Choose the controller")
+call_refused("directory-dc", {"action": "fsmo-move", "target": me, "roles": ["bogus"], "adminPassword": PASSWORD}, "Choose the roles")
+call_refused("directory-dc", {"action": "fsmo-move", "target": me, "roles": ["pdc"]}, "password")
+assert call("directory-dc", {"action": "fsmo-move", "target": me, "roles": ["pdc", "rid"], "adminPassword": PASSWORD})["moved"] == []
+call_refused("directory-dc", {"action": "fsmo-seize", "holder": me, "confirm": me, "roles": ["pdc"]}, "Type the name")
 call_refused("directory-setup", {"action": "join-member", "confirm": True}, "domain role")
 call_refused("directory-setup", {"action": "leave", "adminPassword": PASSWORD}, "isn't a member")
 

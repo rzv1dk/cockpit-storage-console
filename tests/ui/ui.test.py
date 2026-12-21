@@ -78,7 +78,7 @@ window.baseStub = (argv, input) => {
     if (cmd === "curl") return argv[argv.length - 1].includes("api.github.com") ? JSON.stringify({tag_name: "v0.1.0"}) : "9.9.9\n";
     if (cmd === "test" && a2 === "/usr/local/sbin/cockpit-plugins-update") return "";
     if (cmd === "/usr/local/sbin/cockpit-storage-console-runner") {
-        if (a1 === "version") return JSON.stringify({version: 10});
+        if (a1 === "version") return JSON.stringify({version: 11});
         if (a1 === "directory-setup") {
             const action = JSON.parse(input).action;
             if (action === "status") return JSON.stringify(window.stubDC ? {installed: true, role: "active directory domain controller", hostname: "nas"}
@@ -307,6 +307,14 @@ def run_domain(page, base):
     page.wait_for_timeout(300)
     page.locator("tr", has_text="dc2.lab.example.test").locator("button:text-is('Replicate now')").click()
     page.wait_for_timeout(300)
+    # Move the PDC emulator role from DC2 to this server; the administrator's password goes to the helper only.
+    page.click("button:text-is('Move roles…')")
+    pdc = page.locator(".modal tr", has_text="PDC emulator")
+    assert pdc.locator("td").nth(1).inner_text() == "DC2"
+    pdc.locator("select").select_option("NAS")
+    page.fill(".modal input[type=password]", "Admin-Secret-1")
+    page.click(".modal button:text-is('Move')")
+    page.wait_for_selector(".modal", state="detached", timeout=5000)
     page.wait_for_selector("text=samba-backup-lab.example.test-2026-12-20.tar.bz2", timeout=10000)
     shots(page, "domain")
     page.click("button:text-is('Back up now')")
@@ -359,14 +367,17 @@ def run_domain(page, base):
     members = next(c for c in calls if c["action"] == "set-members")
     assert members["name"] == "Media Team" and sorted(members["members"]) == ["Administrator", "ada"], members
     for command, action in (("directory-dc", "backup"), ("directory-dns", "add-record"), ("directory-gpo", "add-drive"),
-                            ("directory-dc", "dns-register"), ("directory-dc", "replicate")):
+                            ("directory-dc", "dns-register"), ("directory-dc", "replicate"), ("directory-dc", "fsmo-move")):
         assert any(c.get("command") == command and c["action"] == action for c in calls), (command, action, calls)
     assert any(c["action"] == "create-ou" and c["name"] == "Sales" for c in calls), calls
     assert any(c["action"] == "unlock" and c["name"] == "ada" for c in calls), calls
+    move = next(c for c in calls if c["action"] == "fsmo-move")
+    assert move["target"] == "NAS" and move["roles"] == ["pdc"] and move["adminPassword"] == "Admin-Secret-1", move
+    assert not any("Admin-Secret-1" in r for r in records), "the password reached a change record"
     for title in ("changed domain user ada", "deleted domain user ada", "changed the members of domain group Media Team",
                   "backed up the Active Directory domain", "created organisational unit Sales", "added DNS record printer A in lab.example.test",
                   "added a drive map to group policy Office drives", "unlocked domain user ada",
-                  "re-registered this controller's DNS records", "replicated now from DC2"):
+                  "re-registered this controller's DNS records", "replicated now from DC2", "moved pdc to NAS"):
         assert title in records, (title, records)
     assert not page.locator(".banner.bad").all_inner_texts()
 
