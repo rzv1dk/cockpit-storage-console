@@ -2,7 +2,7 @@
 # cockpit-storage-console-runner: Storage Console's root helper. Keeps its settings files and change
 # records, and answers the few checks the page used to make with a shell. Installed by the page (and
 # by the installers) as /usr/local/sbin/cockpit-storage-console-runner; changes here are overwritten.
-# version: 12
+# version: 13
 """Commands (JSON on standard output, errors on standard error with exit status 1):
   version | about | migrate
   record                 a change record, as JSON on standard input: {"action", "details", "status", "error"}
@@ -30,7 +30,7 @@
                                delete-record)
   directory-gpo                Group Policy (list, create, rename, delete, link, unlink, add-drive, remove-drive, backup)
   directory-dc                 controllers and their care (controllers, backup, backups, delete-backup, restore,
-                               fix-sysvol, demote, remove-domain, settings, get-settings) and replication repair
+                               renew-cert, fix-sysvol, demote, remove-domain, settings, get-settings) and replication repair
                                (sync-status, replicate, push, kcc, dns-register, dbcheck-fix, sysvol-sync, fsmo-transfer,
                                fsmo-move, fsmo-seize, remove-dead)
   directory-check              run by cockpit-storage-console-ad-check.timer: alerts through cockpit-notify
@@ -58,7 +58,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = 12
+VERSION = 13
 RUNNER = "/usr/local/sbin/cockpit-storage-console-runner"
 PREFIX = "" if os.path.realpath(sys.argv[0]) == RUNNER else os.environ.get("COCKPIT_STORAGE_CONSOLE_TEST_ROOT", "")
 P = lambda path: Path(PREFIX + path)  # noqa: E731
@@ -1916,6 +1916,8 @@ def directory_dc(request):
         return directory_sync(db, action, request)
     if action == "backup":
         return {"ok": True, "backup": backup_domain()}
+    if action == "renew-cert":
+        return renew_certificate()
     if action == "fix-sysvol":
         ad_command(["samba-tool", "ntacl", "sysvolreset"], timeout=300)
         return {"ok": True}
@@ -2212,6 +2214,58 @@ def directory_sync(db, action, request):
         ad_command(["samba-tool", "dbcheck", "--cross-ncs", "--fix", "--yes"], check=False, timeout=1800)
         return {"ok": True}
     fail("Unknown replication action.")
+
+
+def certificate_expiry(path):
+    end = ad_command(["openssl", "x509", "-enddate", "-noout", "-in", str(path)], check=False).stdout.strip()
+    try:
+        expires = datetime.datetime.strptime(end.split("=", 1)[1], "%b %d %H:%M:%S %Y %Z").replace(tzinfo=datetime.timezone.utc)
+    except (IndexError, ValueError):
+        return None
+    return int(expires.timestamp())
+
+
+def renew_certificate():
+    """Replace Samba's self-made LDAPS certificate (700 days, never renewed by Samba) with a new one: the old files
+    are moved aside, samba-ad-dc is restarted and makes new ones. If it doesn't, the old files are put back."""
+    if testparm("tls enabled").lower() not in ("yes", "true", "1"):
+        fail("TLS is turned off on this controller (tls enabled = no), so there's no certificate to renew.")
+    defaults = {"tls keyfile": "tls/key.pem", "tls certfile": "tls/cert.pem", "tls cafile": "tls/ca.pem"}
+    if any(testparm(key) != value for key, value in defaults.items()):
+        fail("This controller uses its own certificate (tls keyfile, certfile or cafile in smb.conf). Renew it where it was made; "
+             "Samba only renews the certificate it made itself.")
+    if not unit_active("samba-ad-dc"):
+        fail("samba-ad-dc isn't running as a service here, so it can't be restarted to make the new certificate.")
+    folder = Path(testparm("private dir")) / "tls"
+    files = [folder / name for name in ("key.pem", "cert.pem", "ca.pem")]
+    before = certificate_expiry(folder / "cert.pem")
+    kept = folder.with_name(f"tls.storage-console-{datetime.datetime.now():%Y%m%d-%H%M%S}")
+    kept.mkdir(mode=0o700)
+    for path in files:
+        if path.exists():
+            shutil.move(str(path), kept / path.name)
+
+    def started():
+        for _ in range(120):
+            if (folder / "cert.pem").is_file():
+                try:
+                    with socket.create_connection(("127.0.0.1", 636), timeout=1):
+                        return True
+                except OSError:
+                    pass
+            time.sleep(0.5)
+        return False
+
+    ad_command(["systemctl", "restart", "samba-ad-dc"], check=False, timeout=120)
+    if not started():
+        for path in files:
+            path.unlink(missing_ok=True)
+        for path in kept.iterdir():
+            shutil.move(str(path), folder / path.name)
+        kept.rmdir()
+        ad_command(["systemctl", "restart", "samba-ad-dc"], check=False, timeout=120)
+        fail("Samba didn't make a new certificate, so the old one was put back and the controller restarted.")
+    return {"ok": True, "before": before, "expires": certificate_expiry(folder / "cert.pem"), "kept": str(kept)}
 
 
 def retire_controller():

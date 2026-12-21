@@ -6,6 +6,7 @@ environment says so: STORAGE_CONSOLE_AD_TEST=1, as root, on a provisioned Samba 
 Account names start with sctest so a rerun starts clean."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -285,6 +286,11 @@ call_refused("directory-dc", {"action": "fsmo-move", "target": me, "roles": ["bo
 call_refused("directory-dc", {"action": "fsmo-move", "target": me, "roles": ["pdc"]}, "password")
 assert call("directory-dc", {"action": "fsmo-move", "target": me, "roles": ["pdc", "rid"], "adminPassword": PASSWORD})["moved"] == []
 call_refused("directory-dc", {"action": "fsmo-seize", "holder": me, "confirm": me, "roles": ["pdc"]}, "Type the name")
+# Renewing the LDAPS certificate: a new one from Samba, the old one kept aside.
+if subprocess.run(["systemctl", "is-active", "samba-ad-dc"], capture_output=True).returncode == 0:
+    renewed = call("directory-dc", {"action": "renew-cert"})
+    assert renewed["expires"] and renewed["expires"] >= (renewed["before"] or 0) and os.path.isfile(f"{renewed['kept']}/cert.pem"), renewed
+    shutil.rmtree(renewed["kept"])
 call_refused("directory-setup", {"action": "join-member", "confirm": True}, "domain role")
 call_refused("directory-setup", {"action": "leave", "adminPassword": PASSWORD}, "isn't a member")
 

@@ -78,7 +78,7 @@ window.baseStub = (argv, input) => {
     if (cmd === "curl") return argv[argv.length - 1].includes("api.github.com") ? JSON.stringify({tag_name: "v0.1.0"}) : "9.9.9\n";
     if (cmd === "test" && a2 === "/usr/local/sbin/cockpit-plugins-update") return "";
     if (cmd === "/usr/local/sbin/cockpit-storage-console-runner") {
-        if (a1 === "version") return JSON.stringify({version: window.stubHelperVersion || 12});
+        if (a1 === "version") return JSON.stringify({version: window.stubHelperVersion || 13});
         if (a1 === "role") return JSON.stringify({role: window.stubDC ? "active directory domain controller" : "standalone server"});
         if (a1 === "directory-setup") {
             const action = JSON.parse(input).action;
@@ -88,7 +88,8 @@ window.baseStub = (argv, input) => {
                 : {configured: false});
             if (action === "checks") return JSON.stringify({checks: [
                 {id: "service", label: "Domain controller service", state: "ok", detail: "samba-ad-dc is running"},
-                {id: "sysvol", label: "SYSVOL permissions", state: "warn", detail: "Wrong permissions on policy files"}]});
+                {id: "sysvol", label: "SYSVOL permissions", state: "warn", detail: "Wrong permissions on policy files"},
+                {id: "certificate", label: "LDAPS certificate", state: "warn", detail: "Expires 4 Jan 2027 (14 days)"}]});
             throw new Error(`Unexpected directory setup action: ${action}`);
         }
         if (["directory-dns", "directory-gpo", "directory-dc"].includes(a1) && window.stubDC) {
@@ -109,7 +110,8 @@ window.baseStub = (argv, input) => {
                         partitions: 1, failures: 1, pending: 0,
                         neighbors: [{peer: "DC2", partition: "DC=lab,DC=example,DC=test", lastSuccess: "", failures: 3, message: "WERR_FILE_NOT_FOUND",
                                      hint: "This controller can't find the other one in DNS."}], outbound: []},
-                    backups: {backups: [{name: "samba-backup-lab.example.test-2026-12-20.tar.bz2", size: 1708465, at: 1797800000}], settings: {}}},
+                    backups: {backups: [{name: "samba-backup-lab.example.test-2026-12-20.tar.bz2", size: 1708465, at: 1797800000}], settings: {}},
+                    "renew-cert": {ok: true, before: 1798934400, expires: 1858338737, kept: "/var/lib/samba/private/tls.storage-console-x"}},
             };
             return JSON.stringify(answers[a1][request.action] || {ok: true});
         }
@@ -320,6 +322,11 @@ def run_domain(page, base):
     page.wait_for_selector(".modal", state="detached", timeout=5000)
     page.wait_for_selector("text=samba-backup-lab.example.test-2026-12-20.tar.bz2", timeout=10000)
     shots(page, "domain")
+    page.click("button:text-is('Renew certificate…')")
+    page.wait_for_selector(".modal >> text=Expires 4 Jan 2027 (14 days)", timeout=5000)
+    page.click(".modal button:text-is('Renew')")
+    page.wait_for_selector(".modal", state="detached", timeout=5000)
+    page.wait_for_selector(".ck-toast >> text=New certificate, valid until", timeout=5000)
     page.click("button:text-is('Back up now')")
     page.wait_for_timeout(300)
     collect()
@@ -370,7 +377,8 @@ def run_domain(page, base):
     members = next(c for c in calls if c["action"] == "set-members")
     assert members["name"] == "Media Team" and sorted(members["members"]) == ["Administrator", "ada"], members
     for command, action in (("directory-dc", "backup"), ("directory-dns", "add-record"), ("directory-gpo", "add-drive"),
-                            ("directory-dc", "dns-register"), ("directory-dc", "replicate"), ("directory-dc", "fsmo-move")):
+                            ("directory-dc", "dns-register"), ("directory-dc", "replicate"), ("directory-dc", "fsmo-move"),
+                            ("directory-dc", "renew-cert")):
         assert any(c.get("command") == command and c["action"] == action for c in calls), (command, action, calls)
     assert any(c["action"] == "create-ou" and c["name"] == "Sales" for c in calls), calls
     assert any(c["action"] == "unlock" and c["name"] == "ada" for c in calls), calls
@@ -380,7 +388,8 @@ def run_domain(page, base):
     for title in ("changed domain user ada", "deleted domain user ada", "changed the members of domain group Media Team",
                   "backed up the Active Directory domain", "created organisational unit Sales", "added DNS record printer A in lab.example.test",
                   "added a drive map to group policy Office drives", "unlocked domain user ada",
-                  "re-registered this controller's DNS records", "replicated now from DC2", "moved pdc to NAS"):
+                  "re-registered this controller's DNS records", "replicated now from DC2", "moved pdc to NAS",
+                  "renewed the domain controller's LDAPS certificate"):
         assert title in records, (title, records)
     assert not page.locator(".banner.bad").all_inner_texts()
 

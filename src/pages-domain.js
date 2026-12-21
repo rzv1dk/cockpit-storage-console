@@ -279,12 +279,29 @@ function checksPanel() {
     const checks = S.adChecks;
     return h("div", { class: "panel" },
         h("div", { class: "panel-title" }, icon("shield"), "Health checks", h("span", { class: "spacer" }),
+            checks?.some(c => c.id === "certificate") ? btn("Renew certificate…", renewCertificateModal, { disabled: S.admin !== true }) : null,
             checks?.some(c => c.id === "sysvol" && c.state !== "ok") ? btn("Fix SYSVOL permissions", () => adRun(() => NAS.fixSysvol(), "SYSVOL permissions reset", loadDomainPage), { disabled: S.admin !== true }) : null,
             btn(S.busy.domain ? "Checking…" : "Check again", () => void loadDomainPage(), { ic: "refresh", disabled: S.busy.domain })),
         errBanner("adChecks"),
         !checks ? loading() : h("table", { class: "grid" },
             h("thead", {}, h("tr", {}, h("th", {}, "Check"), h("th", {}, "Result"), h("th", {}, "Details"))),
             h("tbody", {}, checks.map(c => h("tr", {}, h("td", { class: "name" }, c.label), h("td", {}, badge(...STATE_BADGE[c.state])), h("td", {}, c.detail))))));
+}
+
+function renewCertificateModal() {
+    const current = S.adChecks?.find(c => c.id === "certificate");
+    openModal({
+        title: "Renew the LDAPS certificate", size: "small", saveLabel: "Renew",
+        render: () => h("div", { class: "form" },
+            h("p", { class: "full" }, "Samba makes its own LDAPS certificate, valid for 700 days, and never renews it. Renewing makes a new one now: the controller restarts, so sign-ins pause for a few seconds."),
+            current ? field("Now", h("div", {}, current.detail)) : null,
+            h("p", { class: "full help" }, "The old certificate is kept beside the new one. Anything set up to trust the old certificate (a VPN, an app that checks passwords over LDAPS) needs the new one: it's ca.pem in the tls folder of the domain's private folder.")),
+        onSave: async () => {
+            const r = await NAS.renewCertificate();
+            toast(`New certificate, valid until ${dayText(r.expires)}`);
+            await loadDomainPage();
+        },
+    });
 }
 
 function alertsPanel() {

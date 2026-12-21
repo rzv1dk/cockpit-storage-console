@@ -42,7 +42,7 @@ const NAS = (() => {
     /* The root helper (cockpit-storage-console-runner): settings files, change records and a few checks.
        It ships beside this file and is installed as root when missing or out of date. */
     const RUNNER = "/usr/local/sbin/cockpit-storage-console-runner";
-    const RUNNER_VERSION = 12;
+    const RUNNER_VERSION = 13;
     const helper = async (args, opts = {}) => JSON.parse(await run([RUNNER, ...args], opts));
     let helperReady = null;
     /* The helper is backward compatible: one at least as new as this page is used as it is. After an update, a page
@@ -208,6 +208,7 @@ const NAS = (() => {
     const restoreDomain = fields => directoryDc("restore", fields);
     const replicateNow = () => directoryDc("replicate");
     const fixSysvol = () => directoryDc("fix-sysvol");
+    const renewCertificate = () => directoryDc("renew-cert");
     const repairReplication = (action, fields = {}) => directoryDc(action, fields);
     const demoteController = fields => directoryDc("demote", fields);
     const removeDomain = fields => directoryDc("remove-domain", fields);
@@ -1799,7 +1800,7 @@ const NAS = (() => {
         changePolicy: (action, a) => `${{ create: "created", rename: "renamed", delete: "deleted", link: "linked", unlink: "unlinked", "add-drive": "added a drive map to", "remove-drive": "removed a drive map from", backup: "backed up" }[action] || action} group policy ${a?.name || a?.guid || ""}`,
         backupDomain: () => "backed up the Active Directory domain", deleteDomainBackup: a => `deleted domain backup ${who(a)}`,
         restoreDomain: a => `restored the Active Directory domain from ${a?.name || "a backup"}`, replicateNow: () => "replicated the domain now",
-        fixSysvol: () => "reset SYSVOL permissions",
+        fixSysvol: () => "reset SYSVOL permissions", renewCertificate: () => "renewed the domain controller's LDAPS certificate",
         repairReplication: (action, a) => ({ replicate: `replicated now${a?.full ? " (full resync)" : ""} from ${a?.peer || "every controller"}`,
             push: `pushed changes to ${a?.peer || "every controller"}`, kcc: "recalculated the replication links", "dns-register": "re-registered this controller's DNS records",
             "dbcheck-fix": "fixed directory database errors", "sysvol-sync": `copied SYSVOL from ${a?.peer || "the PDC emulator"}`,
@@ -1828,7 +1829,7 @@ const NAS = (() => {
         deleteDirectoryGroup, importDirectoryUsers, installDirectory, uninstallDirectory, provisionDirectory,
         unlockDirectoryUser, makeDirectoryHome, createOu, updateOu, deleteOu, moveDirectoryObject, updateDirectoryGroup, createComputer,
         changeComputer, savePasswordPolicy, assignUnixIds, saveDirectorySettings, changeDnsRecord, changeDnsZone, changePolicy, backupDomain,
-        deleteDomainBackup, restoreDomain, replicateNow, fixSysvol, repairReplication, demoteController, removeDomain, joinDomainController, joinDomainMember, leaveDomain };
+        deleteDomainBackup, restoreDomain, replicateNow, fixSysvol, renewCertificate, repairReplication, demoteController, removeDomain, joinDomainController, joinDomainMember, leaveDomain };
     const R = Object.fromEntries(Object.entries(RECORDED).map(([name, fn]) => [name, recorded(name, fn)]));
 
     return {
