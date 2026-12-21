@@ -78,7 +78,7 @@ window.baseStub = argv => {
     if (cmd === "curl") return argv[argv.length - 1].includes("api.github.com") ? JSON.stringify({tag_name: "v0.1.0"}) : "9.9.9\n";
     if (cmd === "test" && a2 === "/usr/local/sbin/cockpit-plugins-update") return "";
     if (cmd === "/usr/local/sbin/cockpit-storage-console-runner") {
-        if (a1 === "version") return JSON.stringify({version: 3});
+        if (a1 === "version") return JSON.stringify({version: 7});
         if (a1 === "write-file") return JSON.stringify({saved: "file"});
         if (a1 === "make-home") return JSON.stringify({made: a2});
         if (a1 === "migrate") return JSON.stringify({done: []});
@@ -93,11 +93,11 @@ window.baseStub = argv => {
         if (a1 === "write-setting") return JSON.stringify({saved: a2});
     }
     if (cmd === "/usr/local/sbin/cockpit-plugins-update") return "== storage-console\n  installing 9.9.9\n";
-    if (cmd === "getent" && a1 === "passwd" && argv.length === 2) return [
+    if (cmd === "getent" && a1 === "passwd" && (argv.length === 2 || a2 === "-s")) return [
         "root:x:0:0:root:/root:/bin/bash",
         "alice:x:1001:1001:Alice Example:/srv/data1/alice:/usr/sbin/nologin",
         "bob:x:1002:1002:Bob Example:/home/bob:/bin/bash"].join("\n") + "\n";
-    if (cmd === "getent" && a1 === "group" && argv.length === 2) return [
+    if (cmd === "getent" && a1 === "group" && (argv.length === 2 || a2 === "-s")) return [
         "root:x:0:", "sudo:x:27:bob", "alice:x:1001:", "bob:x:1002:", "family:x:2000:alice,bob"].join("\n") + "\n";
     if (cmd === "getent") return { fail: "not found", status: 2 };
     if (cmd === "net" && a1 === "conf" && a2 === "list")

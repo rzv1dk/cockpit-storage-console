@@ -3,13 +3,107 @@
 
 /* ----- Users ----- */
 
-function downloadJson(name, data) {
-    const blob = new Blob([JSON.stringify(data, null, 2) + "\n"], { type: "application/json" });
+function downloadFile(name, text, type) {
+    const blob = new Blob([text], { type });
     const url = URL.createObjectURL(blob);
     const a = h("a", { href: url, download: name });
     document.body.append(a);
     a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+const downloadJson = (name, data) => downloadFile(name, JSON.stringify(data, null, 2) + "\n", "application/json");
+
+async function exportUsersCsv(type) {
+    const domain = type === "domain";
+    const headers = domain ? ["username", "groups"] : ["username", "uid", "full_name", "home", "groups"];
+    const rows = domain ? (await NAS.directory("csv-users")).users.map(user => [user.username, user.groups.join(";")])
+        : (await NAS.loadIdentities()).users.map(user => [user.name, user.uid, user.fullname, user.home, user.groups.join(";")]);
+    const quote = value => {
+        const text = String(value ?? "");
+        const safe = /^\s*[=+\-@]/.test(text) ? "'" + text : text;
+        return `"${safe.replace(/"/g, '""')}"`;
+    };
+    downloadFile(`storage-console-${domain ? "ad" : "local"}-users.csv`,
+        [headers, ...rows].map(row => row.map(quote).join(",")).join("\r\n") + "\r\n", "text/csv;charset=utf-8");
+    toast(`Exported ${rows.length} users; no passwords included.`);
+}
+
+function userCsvDialog() {
+    const form = { type: S.accountType === "domain" ? "domain" : "local", mode: "export", file: null };
+    const dialog = openModal({
+        title: "User CSV import and export", size: "small", saveLabel: "Continue",
+        render: redraw => h("div", { class: "form" },
+            field("Action", selectIn(form, "mode", [["export", "Export CSV"], ["import", "Import CSV"]], redraw)),
+            field("Account type", selectIn(form, "type", [["local", "Local Accounts"],
+                ...(S.directory ? [["domain", "Active Directory"]] : [])], redraw)),
+            form.mode === "import" ? [
+                field("CSV file", h("input", { type: "file", accept: ".csv,text/csv",
+                    onchange: e => { form.file = e.target.files[0]; } })),
+                helpText(form.type === "domain" ? "Columns: username,groups. Separate multiple group names with a semicolon."
+                    : "Columns: username,uid,full_name,home,groups. Separate multiple group names with a semicolon."),
+            ] : null),
+        onSave: async () => {
+            if (form.mode === "export") return exportUsersCsv(form.type);
+            if (!form.file || form.file.size > 1024 * 1024) throw new Error("Choose a CSV file no larger than 1 MiB.");
+            const rows = await NAS.parseUsersCsv(await form.file.text());
+            const domain = form.type === "domain";
+            const data = { format: "storage-console-users", version: 1, csv: true,
+                users: rows.map(row => ({ name: row.username, uid: Number(row.uid), fullname: row.full_name ?? "", home: row.home, groups: row.groups })) };
+            const preview = domain ? await previewDirectoryCsv(rows) : await NAS.previewUserImport(data);
+            dialog.close();
+            reviewUsersCsv(preview, domain, data);
+        },
+    });
+}
+
+async function previewDirectoryCsv(rows) {
+    const directory = await NAS.directory("list");
+    const users = new Set(directory.users.map(user => user.name.toLowerCase()));
+    const groups = new Set(directory.groups.map(group => group.toLowerCase()));
+    return rows.map(({ username: name, groups: membership }) => {
+        const row = { name, groups: membership, status: "skip" };
+        if (!/^[a-z0-9_][a-z0-9_.-]{0,19}$/i.test(name)) return { ...row, reason: "Invalid domain username" };
+        if (users.has(name.toLowerCase())) return { ...row, reason: "Username already exists or is repeated in the file" };
+        if (membership.some(group => !groups.has(group.toLowerCase()))) return { ...row, reason: "One or more groups do not exist" };
+        users.add(name.toLowerCase());
+        return { ...row, status: "ready" };
+    });
+}
+
+function reviewUsersCsv(preview, domain, data) {
+    const ready = preview.filter(row => row.status === "ready");
+    const dialog = openModal({
+        title: "Review CSV user import", size: "wide", saveLabel: ready.length ? `Import ${ready.length} users` : null,
+        render: () => [
+            h("p", {}, `${ready.length} ready · ${preview.length - ready.length} skipped. Existing users are skipped; no groups are created.`),
+            helpText(domain ? "New AD users are disabled until you set their passwords and enable them."
+                : "New local users have a locked password and no-login shell. No home folders or SMB accounts are created."),
+            helpText("Listed group memberships are applied to newly created users. Review any groups that grant administrative access."),
+            h("div", { class: "dirlist" }, preview.map(row => h("div", { class: "pad" },
+                h("b", {}, row.name), ` — ${row.reason || "Ready"}`, row.groups.length ? ` · Groups: ${row.groups.join(", ")}` : ""))),
+        ],
+        onSave: async () => {
+            let results;
+            if (domain) {
+                for (const row of ready) {
+                    try {
+                        await NAS.directory("import-user", { name: row.name, groups: row.groups });
+                        row.status = "created";
+                        row.reason = "Disabled AD user created";
+                    } catch (e) { row.status = "failed"; row.reason = e.message; }
+                }
+                results = preview;
+                await NAS.recordChange(`Imported ${results.filter(row => row.status === "created").length} AD users from CSV`);
+            } else {
+                const imported = await NAS.importUsers({ ...data, users: data.users.filter((_, index) => preview[index].status === "ready") });
+                let index = 0;
+                results = preview.map(row => row.status === "ready" ? imported[index++] : row);
+            }
+            await load("ids");
+            dialog.close();
+            showImportResults(results, domain, true);
+        },
+    });
 }
 async function exportUserList() {
     try {
@@ -25,7 +119,7 @@ async function exportShareList() {
         toast(`Exported ${result.shares.length} shares.`);
     } catch (e) { toast(`Could not export shares: ${e.message}`, true) }
 }
-function showImportResults(results) {
+function showImportResults(results, domain = false, csv = false) {
     const created = results.filter(r => r.status === "created").length;
     const skipped = results.filter(r => r.status === "skip").length;
     const failed = results.filter(r => r.status === "failed").length;
@@ -33,7 +127,8 @@ function showImportResults(results) {
         title: "User import results", saveLabel: null,
         render: () => [
             h("p", {}, `${created} created, ${skipped} skipped, ${failed} failed.`),
-            h("p", { class: "help" }, "Created accounts have locked passwords and a no-login shell; no SMB accounts were created. Review access and set passwords separately. Home folders, supplementary groups and shares were not created or changed. Password locks alone may not prevent every form of non-password authentication."),
+            h("p", { class: "help" }, domain ? "Created AD accounts are disabled. Set a password and enable sign-in when ready."
+                : `Created accounts have locked passwords and a no-login shell. No SMB accounts, home folders or shares were created.${csv ? " Existing groups were assigned as listed." : " Supplementary groups were not assigned."}`),
             h("div", { class: "dirlist" }, results.map(r => h("div", { class: "pad" },
                 h("b", {}, r.name), ` — ${r.status}: ${r.reason}`))),
         ],
@@ -68,6 +163,7 @@ function sortedUsers(users, sort) {
     const value = (u, key) => {
         switch (key) {
             case "name": return u.name || "";
+            case "type": return u.directory ? "Active Directory" : "Local Accounts";
             case "fullname": return u.fullname || "";
             case "uid": return Number(u.uid);
             case "gid": return Number(u.gid);
@@ -99,38 +195,143 @@ function sortHeader(label, key, stateKey) {
 const userSortHeader = (label, key) => sortHeader(label, key, "userSort");
 const shareSortHeader = (label, key) => sortHeader(label, key, "shareSort");
 
+function accountFilter() {
+    return S.ids.dc ? h("label", { class: "row" }, "Show",
+        selectIn(S, "accountType", [["all", "All"], ["local", "Local Accounts"], ["domain", "Active Directory"]], render)) : null;
+}
+
+function accountToolbar(key, placeholder, ...actions) {
+    return h("div", { class: "toolbar account-toolbar" },
+        h("div", { class: "row" }, searchBox(key, placeholder), accountFilter()),
+        h("div", { class: "row account-toolbar-actions" }, actions));
+}
+
+function accountActions(type, ...buttons) {
+    return h("td", { class: "act" }, h("div", { class: `account-actions ${type}` },
+        buttons.map(button => button || h("span", { "aria-hidden": "true" }))));
+}
+
+function accountVisible(row) {
+    return !S.ids.dc || S.accountType === "all" || (S.accountType === "domain") === !!row.directory;
+}
+
+const qualifiedAccount = name => `${S.directory.domain}\\${name}`;
+
+function accountCreate(kind, local, domain) {
+    if (!S.directory || S.accountType === "local") return local();
+    if (S.accountType === "domain") return domain();
+    const m = { type: "local" };
+    const dialog = openModal({
+        title: `Create ${kind}`, size: "small", saveLabel: "Continue",
+        render: () => field("Account type", selectIn(m, "type", [["local", "Local Accounts"], ["domain", "Active Directory"]])),
+        onSave: () => {
+            dialog.close();
+            if (m.type === "domain") domain();
+            else local();
+        },
+    });
+}
+
+async function changeDirectory(action, fields, message) {
+    await NAS.directory(action, fields);
+    await NAS.recordChange(message);
+    toast(message);
+    await loadDirectory();
+    render();
+}
+
+function directoryPassword(user) {
+    const m = { name: user?.name || "", password: "", confirm: "", mustChange: false };
+    openModal({
+        title: user ? `Reset password – ${qualifiedAccount(user.name)}` : "Create Active Directory user",
+        size: "small",
+        saveLabel: user ? "Reset password" : "Create",
+        render: () => h("div", { class: "form" },
+            user ? null : field("Username", textIn(m, "name", { autocomplete: "off" })),
+            field("Password", h("input", { type: "password", autocomplete: "new-password", oninput: e => { m.password = e.target.value; } })),
+            field("Confirm password", h("input", { type: "password", autocomplete: "new-password", oninput: e => { m.confirm = e.target.value; } })),
+            checkIn(m, "mustChange", "Require password change at next sign-in")),
+        onSave: async () => {
+            if (!m.password || m.password !== m.confirm) throw new Error("Enter matching passwords.");
+            const { name, password, mustChange } = m;
+            await changeDirectory(user ? "password" : "create-user", { name, password, mustChange },
+                `${user ? "Reset password for" : "Created"} ${qualifiedAccount(name)}`);
+        },
+    });
+}
+
+async function editDirectoryUser(user) {
+    try {
+        const account = qualifiedAccount(user.name);
+        const m = await NAS.directory("profile", { name: user.name });
+        const fields = [
+            ["givenName", "First name"], ["sn", "Last name"], ["displayName", "Display name"],
+            ["mail", "Email"], ["description", "Description"],
+        ];
+        openModal({
+            title: `Edit user – ${account}`,
+            render: () => h("div", { class: "form" },
+                field("Username", h("input", { type: "text", value: account, readOnly: true })),
+                fields.map(([key, label]) => field(label, textIn(m, key, { maxlength: 256 })))),
+            onSave: () => changeDirectory("update-profile", { name: user.name, ...m }, `Updated ${account}`),
+        });
+    } catch (e) {
+        toast(e.message, true);
+    }
+}
+
+function directoryToggle(user) {
+    const action = user.enabled ? "disable" : "enable";
+    const label = user.enabled ? "Disable" : "Enable";
+    const account = qualifiedAccount(user.name);
+    confirmModal(`${label} ${account}`, `${label} sign-in for this account across the domain?`, label,
+        () => changeDirectory(action, { name: user.name }, `${label}d ${account}`));
+}
+
 PAGES.users = () => {
-    const head = pageHead("Users", "Local accounts that can sign in to shared folders.");
+    const head = pageHead("Users", "Manage local and Active Directory accounts.");
     if (!S.ids) return [head, errBanner("ids") || loading()];
-    const rows = sortedUsers(S.ids.users.filter(u => matches(S.q.users, u.name, u.fullname, String(u.uid), String(u.gid), ...(u.groups || []))), S.userSort);
+    const domainUsers = (S.directory?.users || []).map(u => ({ ...u, directory: true }));
+    const rows = sortedUsers([...S.ids.users, ...domainUsers].filter(u => accountVisible(u) &&
+        matches(S.q.users, u.directory ? qualifiedAccount(u.name) : u.name, u.fullname, String(u.uid), String(u.gid), ...(u.groups || []))), S.userSort);
     const sel = [...S.sel.users].filter(n => S.ids.users.some(u => u.name === n));
     const upload = h("input", { type: "file", accept: ".json,application/json", hidden: true,
         onchange: e => { const file = e.target.files?.[0]; e.target.value = ""; prepareUserImport(file) } });
-    return [head, adminBanner(), errBanner("ids"),
+    return [head, adminBanner(), errBanner("ids"), errBanner("directory"),
         h("div", { class: "panel" },
-            h("div", { class: "toolbar" },
-                searchBox("users", "Search users"), h("span", { class: "spacer" }),
-                btn("Export users", exportUserList, { disabled: S.admin !== true }),
-                btn("Import users", () => upload.click(), { disabled: S.admin !== true }),
+            accountToolbar("users", "Search users",
+                btn("CSV import / export", userCsvDialog, { disabled: S.admin !== true }),
+                accountVisible({}) ? btn(S.ids.dc ? "Export local users" : "Export users", exportUserList, { disabled: S.admin !== true }) : null,
+                !S.ids.dc ? btn("Import users", () => upload.click(), { disabled: S.admin !== true }) : null,
                 upload,
-                btn(sel.length ? `Delete ${sel.length} selected` : "Delete selected", () => deleteUsers(sel), { kind: "danger", disabled: !sel.length }),
-                btn("Create user", () => userModal(), { kind: "primary", ic: "plus" })),
-            h("div", { class: "panel-body help" }, "Exports include account names, IDs, home paths and group names, but no passwords. Keep the file private."),
+                accountVisible({}) ? btn(sel.length ? `Delete ${sel.length} selected` : "Delete selected", () => deleteUsers(sel), { kind: "danger", disabled: !sel.length }) : null,
+                btn("Create user", () => accountCreate("user", () => userModal(), () => directoryPassword()),
+                    { kind: "primary", ic: "plus", disabled: S.ids.dc && (S.admin !== true || (S.accountType === "domain" && !S.directory)) })),
+            accountVisible({}) ? h("div", { class: "panel-body help" }, "Exports include local account names, IDs, home paths and group names, but no passwords. Keep the file private.") : null,
             rows.length ? h("table", { class: "grid" },
-                h("thead", {}, h("tr", {}, selHeader("users", rows.filter(u => u.name !== S.self).map(u => u.name)),
-                    userSortHeader("Username", "name"), userSortHeader("Full name", "fullname"),
+                h("thead", {}, h("tr", {}, selHeader("users", rows.filter(u => !u.directory && u.name !== S.self).map(u => u.name)),
+                    userSortHeader("Username", "name"), userSortHeader("Type", "type"), userSortHeader("Full name", "fullname"),
                     userSortHeader("UID", "uid"), userSortHeader("Primary GID", "gid"),
-                    userSortHeader("Groups", "groups"), userSortHeader("Login", "login"), userSortHeader("Win/Mac access", "smb"), h("th", {}))),
-                h("tbody", {}, rows.map(u => h("tr", { class: S.sel.users.has(u.name) ? "sel" : "" },
+                    userSortHeader("Groups", "groups"), userSortHeader("Login", "login"), userSortHeader("Win/Mac access", "smb"),
+                    h("th", { class: "account-actions-heading" }, "Actions"))),
+                h("tbody", {}, rows.map(u => u.directory ? h("tr", {},
+                    h("td", { class: "chk" }), h("td", { class: "name" }, qualifiedAccount(u.name)), h("td", {}, badge("Active Directory", "info")),
+                    h("td", {}, "—"), h("td", {}, "—"), h("td", {}, "—"), h("td", {}, "—"),
+                    h("td", {}, u.enabled ? badge("Enabled", "ok") : badge("Disabled", "bad")),
+                    h("td", {}, "Domain account"),
+                    accountActions("user-actions", btn("Edit", () => editDirectoryUser(u)), btn("Password", () => directoryPassword(u)),
+                        btn(u.enabled ? "Disable" : "Enable", () => directoryToggle(u))))
+                    : h("tr", { class: S.sel.users.has(u.name) ? "sel" : "" },
                     selCell("users", u.name, u.name === S.self),
-                    h("td", {}, h("div", { class: "name" }, u.name, " ", u.name === S.self ? badge("you", "info") : null)),
+                     h("td", {}, h("div", { class: "name" }, u.name, " ", u.name === S.self ? badge("you", "info") : null)),
+                    h("td", {}, badge("Local Accounts")),
                     h("td", {}, u.fullname || "—"),
                     h("td", { class: "mono" }, u.uid),
                     h("td", { class: "mono" }, u.gid),
                     h("td", {}, h("div", { class: "tags" }, u.groups.map(g => badge(groupLabel(g), g === "sudo" ? "warn" : "")))),
                     h("td", {}, u.shell.endsWith("nologin") || u.shell.endsWith("false") ? "Files only" : "Shell"),
-                    h("td", {}, u.smb === "enabled" ? badge("Enabled", "ok") : u.smb === "disabled" ? badge("Disabled", "bad") : badge("No password")),
-                    h("td", { class: "act" },
+                     h("td", {}, S.ids.dc ? "—" : u.smb === "enabled" ? badge("Enabled", "ok") : u.smb === "disabled" ? badge("Disabled", "bad") : badge("No password")),
+                    accountActions("user-actions",
                         btn("Edit", () => userModal(u)),
                         btn("Password", () => passwordModal(u)),
                         u.name !== S.self ? btn("Delete", () => deleteUsers([u.name]), { kind: "danger" }) : null))))
@@ -149,7 +350,7 @@ function groupPicker(m, exclude = []) {
 function userModal(u) {
     const isNew = !u;
     const m = isNew
-        ? { name: "", fullname: "", password: "", confirm: "", shell: "/usr/sbin/nologin", groups: new Set(), smb: true, home: true, uid: "", homeMode: "default", homePath: "", existingShare: "" }
+        ? { name: "", fullname: "", password: "", confirm: "", shell: "/usr/sbin/nologin", groups: new Set(), smb: !S.ids.dc, home: true, uid: "", homeMode: "default", homePath: "", existingShare: "" }
         : { name: u.name, fullname: u.fullname, shell: u.shell, groups: new Set(u.groups), smb: u.smb === "enabled",
             homePath: u.home, confirmHomeChange: false, createHomeIfMissing: false };
     const shells = Object.entries(NAS.SHELLS);
@@ -181,7 +382,7 @@ function userModal(u) {
             field("User groups", groupPicker(m, isNew ? [] : [u.primaryGroup])),
             isNew ? field("Home folder and share", selectIn(m, "homeMode", [
                 ["default", "Default home; no new share"], ["custom", "Choose home path; no new share"],
-                ["existing", "Home inside an existing SMB share"], ["private", "New private SMB home share"],
+                 ...(S.ids.dc ? [] : [["existing", "Home inside an existing SMB share"], ["private", "New private SMB home share"]]),
             ], redraw),
                 helpText("Choosing an existing share does not change its Samba permissions. Both Samba and filesystem permissions must allow access.")) : null,
             isNew && m.homeMode === "existing" ? field("Existing SMB share",
@@ -215,10 +416,10 @@ function userModal(u) {
                 helpText("The new folder, if requested, is created with mode 0700 and owned by this user. If you later delete the user with home removal, the home folder and its files can be deleted.")) : null,
             isNew
                 ? field("Options", h("div", { class: "checks" },
-                    checkIn(m, "smb", "Allow Windows/Mac (SMB) file access", redraw),
+                    S.ids.dc ? null : checkIn(m, "smb", "Allow Windows/Mac (SMB) file access", redraw),
                     checkIn(m, "home", "Create a home folder", redraw)),
                     m.homeMode === "existing" || m.homeMode === "private" ? helpText("The selected share option requires SMB access and home-folder creation.") : null)
-                : u.smb === "none"
+                : S.ids.dc ? null : u.smb === "none"
                     ? field("Win/Mac access", helpText("Not set up yet – use Change password and tick “SMB password” to enable it."))
                     : field("Win/Mac access", checkIn(m, "smb", "Allow Windows/Mac (SMB) file access"))),
         onSave: async () => {
@@ -239,7 +440,7 @@ function userModal(u) {
 }
 
 function passwordModal(u) {
-    const m = { password: "", confirm: "", linux: true, smb: true };
+    const m = { password: "", confirm: "", linux: true, smb: !S.ids.dc };
     openModal({
         title: `Change password – ${u.name}`, size: "small",
         render: () => h("div", { class: "form" },
@@ -247,7 +448,7 @@ function passwordModal(u) {
             field("Confirm", h("input", { type: "password", autocomplete: "new-password", oninput: e => m.confirm = e.target.value })),
             field("Apply to", h("div", { class: "checks" },
                 checkIn(m, "linux", "Login password"),
-                checkIn(m, "smb", u.smb === "none" ? "SMB password (also enables Win/Mac access)" : "SMB password")))),
+                S.ids.dc ? null : checkIn(m, "smb", u.smb === "none" ? "SMB password (also enables Win/Mac access)" : "SMB password")))),
         onSave: async () => {
             if (m.password !== m.confirm) throw new Error("Passwords don't match.");
             if (!m.linux && !m.smb) throw new Error("Choose at least one password to change.");
@@ -273,29 +474,73 @@ function deleteUsers(names) {
 
 /* ----- Groups ----- */
 
+function createDirectoryGroup() {
+    const m = { name: "" };
+    openModal({
+        title: "Create Active Directory group", size: "small", saveLabel: "Create",
+        render: () => field("Group name", textIn(m, "name", { autocomplete: "off" })),
+        onSave: () => changeDirectory("create-group", { name: m.name }, `Created ${qualifiedAccount(m.name)}`),
+    });
+}
+
+async function directoryGroup(name) {
+    try {
+        const { members } = await NAS.directory("members", { name });
+        const users = S.directory.users.map(u => u.name);
+        const m = { action: "add-member", member: "" };
+        openModal({
+            title: `Members – ${qualifiedAccount(name)}`, saveLabel: "Apply",
+            render: redraw => h("div", { class: "form" },
+                field("Direct members", h("div", { class: "tags" }, members.length ? members.map(member => badge(member)) : "None")),
+                field("Action", selectIn(m, "action", [["add-member", "Add user"], ["remove-member", "Remove member"]], () => {
+                    m.member = "";
+                    redraw();
+                })),
+                field("Domain account", selectIn(m, "member", [["", "Choose an account"],
+                    ...(m.action === "add-member" ? users.filter(user => !members.includes(user)) : members)
+                        .sort((a, b) => a.localeCompare(b)).map(member => [member, member])])),
+            ),
+            onSave: async () => {
+                if (!m.member) throw new Error("Choose a domain account.");
+                const description = m.action === "add-member" ? `Added ${m.member} to` : `Removed ${m.member} from`;
+                await changeDirectory(m.action, { name, member: m.member }, `${description} ${qualifiedAccount(name)}`);
+            },
+        });
+    } catch (e) {
+        toast(e.message, true);
+    }
+}
+
 PAGES.groups = () => {
     const head = pageHead("User Groups", "Give the same folder permissions to many users at once.");
     if (!S.ids) return [head, errBanner("ids") || loading()];
-    const rows = S.ids.groups.filter(g => matches(S.q.groups, g.name, groupLabel(g.name)));
+    const domainGroups = (S.directory?.groups || []).map(name => ({ name, directory: true }));
+    const rows = [...S.ids.groups, ...domainGroups].filter(g => accountVisible(g) &&
+        matches(S.q.groups, g.name, g.directory ? qualifiedAccount(g.name) : groupLabel(g.name)));
     const sel = [...S.sel.groups].filter(n => S.ids.groups.some(g => g.name === n));
-    return [head, adminBanner(), errBanner("ids"),
+    return [head, adminBanner(), errBanner("ids"), errBanner("directory"),
         h("div", { class: "panel" },
-            h("div", { class: "toolbar" },
-                searchBox("groups", "Search groups"), h("span", { class: "spacer" }),
-                btn(sel.length ? `Delete ${sel.length} selected` : "Delete selected", () => deleteGroups(sel), { kind: "danger", disabled: !sel.length }),
-                btn("Create group", () => groupModal(), { kind: "primary", ic: "plus" })),
+            accountToolbar("groups", "Search groups",
+                accountVisible({}) ? btn(sel.length ? `Delete ${sel.length} selected` : "Delete selected", () => deleteGroups(sel), { kind: "danger", disabled: !sel.length }) : null,
+                btn("Create group", () => accountCreate("group", () => groupModal(), createDirectoryGroup),
+                    { kind: "primary", ic: "plus", disabled: S.ids.dc && (S.admin !== true || (S.accountType === "domain" && !S.directory)) })),
             h("table", { class: "grid" },
-                h("thead", {}, h("tr", {}, selHeader("groups", rows.filter(g => g.name !== "sudo").map(g => g.name)),
-                    h("th", {}, "Group name"), h("th", {}, "GID"), h("th", {}, "Members"), h("th", {}))),
-                h("tbody", {}, rows.map(g => h("tr", { class: S.sel.groups.has(g.name) ? "sel" : "" },
+                h("thead", {}, h("tr", {}, selHeader("groups", rows.filter(g => !g.directory && g.name !== "sudo").map(g => g.name)),
+                    h("th", {}, "Group name"), h("th", {}, "Type"), h("th", {}, "GID"), h("th", {}, "Members"),
+                    h("th", { class: "account-actions-heading" }, "Actions"))),
+                h("tbody", {}, rows.map(g => g.directory ? h("tr", {},
+                    h("td", { class: "chk" }), h("td", { class: "name" }, qualifiedAccount(g.name)), h("td", {}, badge("Active Directory", "info")),
+                    h("td", {}, "—"), h("td", {}, "—"), accountActions("group-actions", btn("Members", () => directoryGroup(g.name)), null))
+                    : h("tr", { class: S.sel.groups.has(g.name) ? "sel" : "" },
                     selCell("groups", g.name, g.name === "sudo"),
                     h("td", {}, h("div", { class: "name" }, groupLabel(g.name)),
                         g.name === "sudo" ? h("div", { class: "sub" }, "sudo – full admin rights")
-                            : g.primaryOf.length ? h("div", { class: "sub" }, `Personal group of ${g.primaryOf.join(", ")}`) : null),
+                             : g.primaryOf.length ? h("div", { class: "sub" }, `Personal group of ${g.primaryOf.join(", ")}`) : null),
+                    h("td", {}, badge("Local Accounts")),
                     h("td", { class: "mono" }, g.gid),
                     h("td", {}, h("div", { class: "tags" }, g.members.length ? g.members.map(m => badge(m)) : h("span", { class: "muted" }, "—"))),
-                    h("td", { class: "act" },
-                        btn("Edit", () => groupModal(g)),
+                    accountActions("group-actions",
+                        btn("Members", () => groupModal(g)),
                         g.name !== "sudo" ? btn("Delete", () => deleteGroups([g.name]), { kind: "danger" }) : null)))))),
     ];
 };

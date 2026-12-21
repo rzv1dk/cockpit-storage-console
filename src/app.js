@@ -1,7 +1,7 @@
 /* Storage Console – UI. Plain DOM; user data only ever goes into text nodes. */
 "use strict";
 
-const STORAGE_CONSOLE_VERSION = "0.8.3";
+const STORAGE_CONSOLE_VERSION = "0.8.7";
 
 /* ---------------- tiny DOM helpers ---------------- */
 
@@ -149,6 +149,9 @@ const S = {
     chassisSelection: null,
     sel: { users: new Set(), groups: new Set(), shares: new Set() },
     q: { users: "", groups: "", shares: "" },
+    accountType: "all",
+    directory: null,
+    directoryHealth: null,
     userSort: { key: "name", direction: "asc" },
     shareSort: { key: "name", direction: "asc" },
     sizes: {}, // path -> { state: "pending"|"ok"|"err", bytes, partial, err, vol }
@@ -165,7 +168,48 @@ async function load(...what) {
     await Promise.all(what.map(async k => {
         try { S[k] = await fns[k](); delete S.err[k] } catch (e) { S.err[k] = e.message; S[k] = S[k] || null }
     }));
+    if (what.includes("ids") && ["overview", "users", "groups", "settings"].includes(S.page)) {
+        await Promise.all([loadDirectory(), S.page === "overview" ? loadDirectoryHealth() : null]);
+    }
     render();
+}
+
+async function loadDirectoryHealth() {
+    if (S.admin !== true) {
+        S.directoryHealth = null;
+        delete S.err.directoryHealth;
+        return;
+    }
+    try {
+        const health = await NAS.directorySetup("health");
+        if (S.admin === true) {
+            S.directoryHealth = health;
+            delete S.err.directoryHealth;
+        }
+    } catch (e) {
+        if (S.admin === true) {
+            S.directoryHealth = null;
+            S.err.directoryHealth = e.message;
+        }
+    }
+}
+
+async function loadDirectory() {
+    const admin = S.admin;
+    delete S.err.directory;
+    if (!S.ids?.dc || admin !== true) {
+        S.directory = null;
+        return;
+    }
+    try {
+        const result = await NAS.directory("list");
+        if (S.admin === true) S.directory = result;
+    } catch (e) {
+        if (S.admin === true) {
+            S.directory = null;
+            S.err.directory = e.message;
+        }
+    }
 }
 
 /* Folder sizes: measured only on request (toolbar button or per-row link),

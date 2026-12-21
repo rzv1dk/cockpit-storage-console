@@ -42,7 +42,7 @@ const NAS = (() => {
     /* The root helper (cockpit-storage-console-runner): settings files, change records and a few checks.
        It ships beside this file and is installed as root when missing or out of date. */
     const RUNNER = "/usr/local/sbin/cockpit-storage-console-runner";
-    const RUNNER_VERSION = 3;
+    const RUNNER_VERSION = 7;
     const helper = async (args, opts = {}) => JSON.parse(await run([RUNNER, ...args], opts));
     let helperReady = null;
     function ensureHelper() {
@@ -134,15 +134,44 @@ const NAS = (() => {
 
     /* ---------- users & groups ---------- */
 
+    const isDomainController = async () =>
+        (await tryRun(["testparm", "-s", "--parameter-name=server role"], { admin: false })).trim() === "active directory domain controller";
+
+    async function directory(action, fields = {}) {
+        await ensureHelper();
+        return helper(["directory"], { input: JSON.stringify({ action, ...fields }) });
+    }
+    async function directorySetup(action, fields = {}) {
+        await ensureHelper();
+        return helper(["directory-setup"], { input: JSON.stringify({ action, ...fields }) });
+    }
+    async function parseUsersCsv(text) {
+        await ensureHelper();
+        return (await helper(["users-csv"], { input: text })).users;
+    }
+    async function shareDirectory() {
+        const dc = await isDomainController();
+        if (dc) return directory("list");
+        const domain = (await tryRun(["wbinfo", "--own-domain"], { admin: false })).trim();
+        const role = (await tryRun(["testparm", "-s", "--parameter-name=server role"], { admin: false })).trim();
+        if (!domain || role !== "member server") return null;
+        const [users, groups] = await Promise.all(["-u", "-g"].map(flag => run(["wbinfo", flag], { admin: false })));
+        const accounts = text => text.trim().split("\n").filter(Boolean).map(name =>
+            name.toUpperCase().startsWith(`${domain.toUpperCase()}\\`) ? name.slice(domain.length + 1) : name)
+            .filter(name => !name.includes("\\"));
+        return { domain, users: accounts(users).map(name => ({ name })), groups: accounts(groups) };
+    }
+
     function parseColon(text) {
         return text.split("\n").filter(Boolean).map(l => l.split(":"));
     }
 
     async function loadIdentities() {
+        const dc = await isDomainController();
         const [pw, gr, smb] = await Promise.all([
-            run(["getent", "passwd"], { admin: false }),
-            run(["getent", "group"], { admin: false }),
-            tryRun(["pdbedit", "-L", "-w"]),
+            run(["getent", "passwd", "-s", "files"], { admin: false }),
+            run(["getent", "group", "-s", "files"], { admin: false }),
+            dc ? "" : tryRun(["pdbedit", "-L", "-w"]),
         ]);
         const smbState = {};
         for (const f of parseColon(smb))
@@ -172,7 +201,7 @@ const NAS = (() => {
         const groups = allGroups.filter(g => (g.gid >= UID_MIN && g.gid <= UID_MAX) || g.name === "sudo");
         users.sort((a, b) => a.name.localeCompare(b.name));
         groups.sort((a, b) => (a.name === "sudo" ? -1 : b.name === "sudo" ? 1 : a.name.localeCompare(b.name)));
-        return { users, groups };
+        return { users, groups, dc };
     }
 
     async function setLinuxPassword(name, pw) {
@@ -181,11 +210,13 @@ const NAS = (() => {
     }
     async function setSambaPassword(name, pw) {
         checkName(name, "Username"); checkPassword(pw);
+        if (await isDomainController()) fail("Use the Active Directory account to change its SMB password.");
         await run(["smbpasswd", "-a", "-s", name], { input: `${pw}\n${pw}\n` });
         await run(["smbpasswd", "-e", name]);
     }
     async function setSambaEnabled(name, on) {
         checkName(name, "Username");
+        if (await isDomainController()) fail("Use the Active Directory account to change its sign-in status.");
         await run(["smbpasswd", on ? "-e" : "-d", name]);
     }
 
@@ -196,6 +227,7 @@ const NAS = (() => {
 
     async function createUser({ name, fullname = "", password, groups = [], shell, smb, home = true, uid = "", homePath = "", homeMode = "default", existingShare = "" }) {
         checkName(name, "Username"); checkPassword(password); checkText(fullname, "Full name");
+        if (smb && await isDomainController()) fail("Create an Active Directory user for SMB access on this server.");
         if (!SHELLS[shell]) fail("Unknown login type.");
         if (!["default", "custom", "existing", "private"].includes(homeMode)) fail("Unknown home option.");
         groups.forEach(g => checkName(g, "Group"));
@@ -228,7 +260,6 @@ const NAS = (() => {
                 } else {
                     if (!smb) fail("A private SMB share requires Windows/Mac access.");
                     checkShareName(name);
-                    if (!shares.registryEnabled) fail("Samba registry shares are not enabled.");
                     if (shares.shares.some(s => s.name.toLowerCase() === name.toLowerCase())) fail(`A share named ${name} already exists.`);
                     let exists = false;
                     await ensureHelper();
@@ -315,7 +346,7 @@ const NAS = (() => {
     async function deleteUser(name, removeHome, self) {
         checkName(name, "Username");
         if (name === self) fail("You can't delete the account you are logged in with.");
-        await tryRun(["smbpasswd", "-x", name]);
+        if (!await isDomainController()) await tryRun(["smbpasswd", "-x", name]);
         await run(["userdel", ...(removeHome ? ["--remove"] : []), "--", name]);
     }
 
@@ -342,6 +373,19 @@ const NAS = (() => {
     const truthy = v => /^(yes|true|1|on)$/i.test((v || "").trim());
     const splitList = v => (v || "").split(/[\s,]+/).filter(Boolean);
     const normPrincipal = p => p.replace(/^[@+&]+/, "@");
+    const principalList = text => (text || "").match(/(?:[^\s,"]+|"[^"]*")+/g)?.map(
+        token => normPrincipal(token.replace(/"/g, ""))) || [];
+
+    function formatPrincipal(principal) {
+        const name = principal.replace(/^@/, "");
+        if (!name.includes("\\")) {
+            checkName(name, "User/group");
+            return principal;
+        }
+        if (!/^[a-z0-9][a-z0-9.-]{0,62}\\(?!-)[^\\/",\x00-\x1f\x7f]{1,128}$/i.test(name))
+            fail("Invalid Active Directory user or group.");
+        return principal.startsWith("@") ? `@"${name}"` : `"${name}"`;
+    }
 
     function parseIni(text) {
         const out = [];
@@ -361,10 +405,10 @@ const NAS = (() => {
         const ro = p["read only"] !== undefined ? truthy(p["read only"])
             : ["writeable", "writable", "write ok"].some(k => p[k] !== undefined) ? !truthy(p.writeable ?? p.writable ?? p["write ok"])
                 : true;
-        const valid = splitList(p["valid users"]).map(normPrincipal);
-        const readL = splitList(p["read list"]).map(normPrincipal);
-        const writeL = splitList(p["write list"]).map(normPrincipal);
-        const deny = splitList(p["invalid users"]).map(normPrincipal);
+        const valid = principalList(p["valid users"]);
+        const readL = principalList(p["read list"]);
+        const writeL = principalList(p["write list"]);
+        const deny = principalList(p["invalid users"]);
         const everyone = valid.length ? "none" : ro ? "ro" : "rw";
         const perms = {};
         for (const x of new Set([...valid, ...readL, ...writeL, ...deny])) {
@@ -398,10 +442,29 @@ const NAS = (() => {
             .map(s => shareFromParams(s.name, s.params, "registry"));
         const fileShares = parseIni(conf || "").filter(s => !["global", "homes", "printers", "print$"].includes(s.name.toLowerCase()))
             .map(s => shareFromParams(s.name, s.params, "file"));
-        const registryEnabled = /^\s*(include\s*=\s*registry|config backend\s*=\s*registry|registry shares\s*=\s*yes)/im.test(conf || "");
+        const registryEnabled = hasRegistryShares(conf) || await sambaSetting("registry shares").then(truthy, () => false);
         const shares = [...registry, ...fileShares.filter(f => !registry.some(r => r.name.toLowerCase() === f.name.toLowerCase()))];
         shares.sort((a, b) => a.name.localeCompare(b.name));
         return { shares, registryEnabled };
+    }
+
+    function hasRegistryShares(conf) {
+        return parseIni(conf || "").some(({ name, params }) => name.toLowerCase() === "global" &&
+            (params.include?.toLowerCase() === "registry" || params["config backend"]?.toLowerCase() === "registry" ||
+             truthy(params["registry shares"]))) ||
+            /^\s*include\s*=\s*registry\s*$/im.test((conf || "").split(/^\s*\[(?!global\])/im)[0]);
+    }
+
+    async function enableRegistryShares() {
+        const path = "/etc/samba/smb.conf";
+        const before = await readFile(path, true);
+        if (!before) fail("No Samba configuration was found.");
+        if (hasRegistryShares(before) || await sambaSetting("registry shares").then(truthy, () => false)) return { backup: null };
+        const marker = "# Storage Console registry shares", end = "# end Storage Console registry shares";
+        const text = insertInSection(before.replace(/\n*$/, "\n"), "global", [marker, "    include = registry", end, ""], marker, end);
+        const role = await isDomainController();
+        return applyBindingFile(path, before, text, [role ? "samba-ad-dc.service" : "smbd.service"],
+            candidate => run(["testparm", "-s", "--", candidate]));
     }
 
     const MANAGED_VFS = ["catia", "fruit", "streams_xattr", "recycle"];
@@ -412,8 +475,7 @@ const NAS = (() => {
         checkText(s.comment, "Description");
         const ro = [], rw = [], deny = [];
         for (const [who, acc] of Object.entries(s.perms)) {
-            checkName(who.replace(/^@/, ""), "User/group");
-            ({ ro, rw, deny })[acc]?.push(who);
+            ({ ro, rw, deny })[acc]?.push(formatPrincipal(who));
         }
         if (s.everyone === "none" && !ro.length && !rw.length)
             fail("Nobody would have access. Give at least one user or group Read or Read/Write, or allow everyone.");
@@ -436,6 +498,7 @@ const NAS = (() => {
             shareOptions["access based share enum"] = s.smbAccessEnum || null;
         }
 
+        if (isNew) await enableRegistryShares();
         if (folder && folder.create) {
             // Made, and given to the group, by the root helper without following a link another user could change.
             if (folder.group) checkName(folder.group, "Group");
@@ -1421,10 +1484,11 @@ const NAS = (() => {
     }
     async function previewUserImport(data) {
         const users = validateUserImport(data);
+        const dc = await isDomainController();
         const [passwords, groups, samba] = await Promise.all([
             run(["getent", "passwd"], { admin: false }),
             run(["getent", "group"], { admin: false }),
-            run(["pdbedit", "-L"]).catch(() => fail("Cannot check existing Samba accounts. Install Samba and enable administrative access before importing users.")),
+            dc ? "" : run(["pdbedit", "-L"]).catch(() => fail("Cannot check existing Samba accounts. Install Samba and enable administrative access before importing users.")),
         ]);
         const accounts = parseColon(passwords), groupEntries = parseColon(groups);
         const existingNames = new Set(accounts.map(f => f[0]));
@@ -1434,7 +1498,7 @@ const NAS = (() => {
         const seenNames = new Set(), plannedUids = new Set();
         return users.map(u => {
             const name = typeof u?.name === "string" ? u.name : "";
-            const row = { name: name || "(invalid name)", uid: u?.uid, home: u?.home, status: "ready", reason: "" };
+            const row = { name: name || "(invalid name)", uid: u?.uid, home: u?.home, groups: data.csv ? u.groups : [], status: "ready", reason: "" };
             if (existingNames.has(name)) return { ...row, status: "skip", reason: "User already exists; unchanged" };
             if (seenNames.has(name)) return { ...row, status: "skip", reason: "Duplicate username in file" };
             seenNames.add(name);
@@ -1451,6 +1515,10 @@ const NAS = (() => {
                 if (existingUids.has(u.uid) || plannedUids.has(u.uid)) fail("UID is already in use or duplicated in the file.");
                 if (existingGroups.has(name)) fail("A group with this username already exists.");
                 if (sambaNames.has(name)) fail("A Samba account with this name already exists; inspect it before importing.");
+                for (const group of row.groups) {
+                    checkName(group, "Group");
+                    if (!existingGroups.has(group)) fail(`Group ${group} does not exist.`);
+                }
                 plannedUids.add(u.uid);
                 row.home = home;
             } catch (e) { row.status = "skip"; row.reason = e.message }
@@ -1474,14 +1542,14 @@ const NAS = (() => {
                 if (await importLookup("group", u.name)) {
                     results.push({ ...row, status: "skip", reason: "A group with this username already exists" }); continue;
                 }
-                const samba = await run(["pdbedit", "-L"]);
+                const samba = await isDomainController() ? "" : await run(["pdbedit", "-L"]);
                 if (parseColon(samba).some(f => f[0] === u.name)) {
                     results.push({ ...row, status: "skip", reason: "A Samba account with this name already exists" }); continue;
                 }
                 // '!' is a locked password marker, not a credential; no home or Samba account is created.
                 await run(["useradd", "--no-create-home", "--user-group", "--password", "!",
                     "--uid", String(u.uid), "--home-dir", row.home, "--shell", "/usr/sbin/nologin",
-                    "--comment", u.fullname, "--", u.name]);
+                    "--comment", u.fullname, ...(row.groups.length ? ["--groups", row.groups.join(",")] : []), "--", u.name]);
                 results.push({ ...row, status: "created", reason: "Password locked; shell disabled; no home folder or SMB account created" });
             } catch (e) {
                 results.push({ ...row, status: "failed", reason: `Check for a partially created account or group before retrying: ${e.message}` });
@@ -1631,7 +1699,8 @@ const NAS = (() => {
 
     return {
         SHELLS, NFS_FILE, run, normPath, folderSize, volumeOf,
-        loadIdentities, createUser, updateUser, deleteUser, setLinuxPassword, setSambaPassword, setSambaEnabled,
+        loadIdentities, createUser, updateUser, deleteUser, setLinuxPassword, setSambaPassword, setSambaEnabled, directory, directorySetup,
+        shareDirectory, enableRegistryShares, parseUsersCsv,
         createGroup, setGroupMembers, deleteGroup,
         loadShares, saveShare, deleteShare,
         loadNfs, saveNfs, switchNfs, parseExports, nfsEnvironment,

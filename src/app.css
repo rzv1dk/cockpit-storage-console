@@ -70,6 +70,14 @@ input[type=text], input[type=password], input[type=search], select, textarea {
 .dir svg.ic { color: var(--warn); flex: none; }
 .dir span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row.between { justify-content: space-between; }
+.account-toolbar { justify-content: space-between; }
+.account-toolbar-actions { justify-content: flex-end; margin-inline-start: auto; }
+table.grid th.account-actions-heading { text-align: right; }
+.account-actions { display: inline-grid; align-items: center; gap: 6px; }
+.account-actions.user-actions { grid-template-columns: 4rem 6.25rem 4.75rem; }
+.account-actions.group-actions { grid-template-columns: 6.25rem 4.75rem; }
+.account-actions > .btn { justify-content: center; }
+.perm-filter { flex-wrap: wrap; }
 table.grid tr.off td { opacity: .6; }
 .ov-version { margin-top: 18px; }
 .ov-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; margin-bottom: 16px; align-items: start; }

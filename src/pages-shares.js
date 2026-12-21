@@ -64,8 +64,16 @@ PAGES.shares = () => {
     const sel = [...S.sel.shares].filter(n => S.shares.shares.some(s => s.name === n && s.source === "registry"));
     return [head, adminBanner(), errBanner("shares"),
         S.shares.registryEnabled ? null : h("div", { class: "banner warn" }, icon("warn"), h("div", { class: "txt" },
-            h("b", {}, "Shares created here won't be active. "), "Add ", h("code", {}, "include = registry"),
-            " to the [global] section of /etc/samba/smb.conf.")),
+            h("b", {}, "Registry shares are off. "),
+            "Storage Console enables them when you create a share. You can also enable them now.",
+            h("div", { class: "row mt" }, btn("Enable registry shares…", () => confirmModal(
+                "Enable registry shares", "Back up Samba’s configuration, enable registry shares and restart the running Samba service? Existing registry shares may become active.",
+                "Enable", async () => {
+                    await NAS.enableRegistryShares();
+                    await NAS.recordChange("Enabled Samba registry shares");
+                    await load("shares");
+                    toast("Samba registry shares are enabled.");
+                }), { disabled: S.admin !== true })))),
         h("div", { class: "panel" },
             h("div", { class: "toolbar" },
                 searchBox("shares", "Search folders"), h("span", { class: "spacer" }),
@@ -133,12 +141,25 @@ function suggestBase() {
 function permMatrix(m, redraw) {
     const f = m._filter;
     const principals = [
-        ...S.ids.users.map(u => ({ id: u.name, label: u.name, sub: u.fullname, type: "User" })),
-        ...S.ids.groups.map(g => ({ id: `@${g.name}`, label: groupLabel(g.name), sub: g.name === "sudo" ? "sudo" : "", type: "Group" })),
+        ...S.ids.users.map(u => ({ id: u.name, label: u.name, sub: u.fullname, type: "User", source: "Local Accounts" })),
+        ...S.ids.groups.map(g => ({ id: `@${g.name}`, label: groupLabel(g.name), sub: g.name === "sudo" ? "sudo" : "", type: "Group", source: "Local Accounts" })),
     ];
+    if (m._directory) {
+        const { domain, users, groups } = m._directory;
+        for (const [type, names] of [["User", users.map(user => user.name)], ["Group", groups]]) {
+            for (const name of names) {
+                const label = `${domain}\\${name}`;
+                const id = type === "Group" ? `@${label}` : label;
+                const existing = Object.keys(m.perms).find(key => key.toLowerCase() === id.toLowerCase());
+                principals.push({ id: existing || id, label, type, source: "Active Directory" });
+            }
+        }
+    }
     for (const id of Object.keys(m.perms))
-        if (!principals.some(p => p.id === id)) principals.push({ id, label: id.replace(/^@/, ""), sub: "no longer exists", type: id.startsWith("@") ? "Group" : "User" });
-    const shown = principals.filter(p => (f.type === "all" || p.type === f.type) && matches(f.q, p.label, p.sub));
+        if (!principals.some(p => p.id === id)) principals.push({ id, label: id.replace(/^@/, ""), sub: "Existing rule", type: id.startsWith("@") ? "Group" : "User",
+            source: id.includes("\\") ? "Active Directory" : "Local Accounts" });
+    const shown = principals.filter(p => (f.type === "all" || p.type === f.type) &&
+        (f.source === "all" || f.source === p.source) && matches(f.q, p.label, p.sub));
     const cell = (p, acc) => h("td", { class: "c" }, h("input", {
         type: "checkbox", checked: m.perms[p.id] === acc, "aria-label": `${p.label}: ${ACCESS_LABEL[acc]}`,
         onchange: e => { if (e.target.checked) m.perms[p.id] = acc; else delete m.perms[p.id]; redraw() },
@@ -150,20 +171,22 @@ function permMatrix(m, redraw) {
     return [
         h("div", { class: "perm-filter" },
             selectIn(f, "type", [["all", "Users and groups"], ["User", "Users"], ["Group", "Groups"]], redraw),
+            selectIn(f, "source", [["all", "All accounts"], ["Local Accounts", "Local Accounts"], ["Active Directory", "Active Directory"]], redraw),
             h("div", { class: "search" }, icon("search"),
                 h("input", { type: "search", placeholder: "Filter", value: f.q, "data-fk": "permq", oninput: e => { f.q = e.target.value; redraw(); const el = document.querySelector('[data-fk="permq"]'); el?.focus(); el?.setSelectionRange(f.q.length, f.q.length) } }))),
+        m._directoryError ? helpText(`Could not list Active Directory accounts: ${m._directoryError}`) : null,
         h("div", { class: "perm-wrap" }, h("table", { class: "perm" },
-            h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Type"),
+            h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Type"), h("th", {}, "Account source"),
                 h("th", { class: "c" }, "Read only"), h("th", { class: "c" }, "Read/Write"), h("th", { class: "c" }, "Deny"))),
             h("tbody", {},
-                h("tr", { class: "everyone" }, h("td", {}, "Everyone else"), h("td", {}, h("span", { class: "muted" }, "all signed-in users")),
+                h("tr", { class: "everyone" }, h("td", {}, "Everyone else"), h("td", {}, h("span", { class: "muted" }, "all signed-in users")), h("td", {}, "—"),
                     evCell("ro"), evCell("rw"), h("td", { class: "c" }, h("label", { class: "check" },
                         h("input", { type: "radio", name: "everyone", checked: m.everyone === "none", onchange: () => { m.everyone = "none"; redraw() } }), "No access"))),
                 shown.map(p => h("tr", {},
                     h("td", {}, h("span", { class: "name" }, p.label), p.sub ? h("span", { class: "muted" }, "  ", p.sub) : null),
-                    h("td", {}, p.type), cell(p, "ro"), cell(p, "rw"), cell(p, "deny")))))),
+                    h("td", {}, p.type), h("td", {}, p.source), cell(p, "ro"), cell(p, "rw"), cell(p, "deny")))))),
         h("div", { class: "checks" },
-            h("p", { class: "help" }, "Deny always wins. Read/Write beats Read only. The folder's Linux permissions must also allow access."),
+            h("p", { class: "help" }, "Deny always wins. Read/Write beats Read only. The account must be able to authenticate to Samba, and Linux folder permissions must also allow access. On an AD domain controller, local accounts do not have SMB sign-in."),
             checkIn(m, "guest", "Allow guest access (no password) – uses the “Everyone else” level")),
     ];
 }
@@ -363,12 +386,16 @@ function browseFolder(start, onPick) {
     go(start, true);
 }
 
-function shareModal(s, startTab) {
+async function shareModal(s, startTab) {
     const isNew = !s;
     const m = isNew
         ? { name: "", comment: "", path: suggestBase() + "/", everyone: "none", perms: S.self ? { [S.self]: "rw" } : {}, guest: false, hidden: false, recycle: true, timeMachine: false, tmMaxSize: "", vfs: [], params: {} }
         : { ...structuredClone({ ...s, params: undefined }), params: s.params };
-    m._filter = { type: "all", q: "" };
+    m._filter = { type: "all", source: "all", q: "" };
+    if (S.admin === true) {
+        try { m._directory = await NAS.shareDirectory(); }
+        catch (e) { m._directoryError = e.message; }
+    }
     m.smbEncryption ??= "";
     m.smbAccessEnum ??= "";
     const smbShareOptions = (key, options) => {
@@ -395,6 +422,7 @@ function shareModal(s, startTab) {
                     },
                 }), isNew ? helpText("The name people see on the network. Can't be changed later.") : null),
                 field("Description", textIn(m, "comment")),
+                isNew && !S.shares?.registryEnabled ? helpText("Creating this share enables registry shares and restarts the running Samba service. Existing registry shares may also become active.") : null,
                 field("Path", h("div", { class: "pathrow" },
                     textIn(m, "path", { spellcheck: "false", "data-fk": "sharepath", onedit: () => { pathTouched = true } }),
                     btn("Browse…", () => browseFolder(m.path, p => {

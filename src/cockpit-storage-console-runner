@@ -2,7 +2,7 @@
 # cockpit-storage-console-runner: Storage Console's root helper. Keeps its settings files and change
 # records, and answers the few checks the page used to make with a shell. Installed by the page (and
 # by the installers) as /usr/local/sbin/cockpit-storage-console-runner; changes here are overwritten.
-# version: 3
+# version: 7
 """Commands (JSON on standard output, errors on standard error with exit status 1):
   version | about | migrate
   record                 a change record, as JSON on standard input: {"action", "details", "status", "error"}
@@ -18,23 +18,31 @@
   make-home PATH USER PARENT   make an empty private home folder, without following links
   share-folder PATH [GROUP]    make a shared folder (and missing parents) if needed and, with GROUP, give it to that
                                group with mode 2770; never through a link another user could have made or changed
+  directory                    manage accounts on the local Samba AD DC; request as JSON on standard input
+  directory-setup              inspect, install or provision Samba AD; request as JSON on standard input
 """
 import contextlib
+import csv
 import datetime
+import fcntl
 import grp
+import ipaddress
+import io
 import json
 import os
 import pwd
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
 
-VERSION = 3
+VERSION = 7
 RUNNER = "/usr/local/sbin/cockpit-storage-console-runner"
 PREFIX = "" if os.path.realpath(sys.argv[0]) == RUNNER else os.environ.get("COCKPIT_STORAGE_CONSOLE_TEST_ROOT", "")
 P = lambda path: Path(PREFIX + path)  # noqa: E731
@@ -427,6 +435,340 @@ def about():
             "notify": Path("/usr/local/sbin/cockpit-notify").is_file()}
 
 
+AD_ENV = {"PATH": SAFE_PATH, "LC_ALL": "C.UTF-8", "HOME": "/root",
+          "DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "l"}
+
+
+def ad_command(argv, text="", timeout=30, check=True):
+    result = subprocess.run(argv, input=text, capture_output=True, text=True,
+                            env=AD_ENV, timeout=timeout, start_new_session=True)
+    if check and result.returncode:
+        fail(result.stderr.strip() or "Samba could not complete the operation.")
+    return result
+
+
+def ad_password(request):
+    password = request["password"]
+    if not isinstance(password, str) or not 1 <= len(password) <= 256 or any(char in password for char in "\0\r\n"):
+        fail("Enter a password without line breaks.")
+    return password
+
+
+def ad_role():
+    if not shutil.which("testparm", path=SAFE_PATH):
+        return ""
+    return ad_command(["testparm", "-s", "--parameter-name=server role"]).stdout.strip()
+
+
+def directory_setup(request):
+    need_root()
+    action = request["action"]
+    pkg = ad_command(["dpkg-query", "-W", "-f=${Status}", "samba-ad-dc"], check=False).stdout
+    installed = pkg == "install ok installed"
+    role = ad_role()
+    if action == "status":
+        return {"installed": installed, "role": role, "hostname": socket.gethostname().split(".")[0]}
+    if action == "health":
+        if role == "active directory domain controller":
+            unit = "samba-ad-dc"
+        elif role == "member server":
+            unit = "winbind"
+        else:
+            return {"configured": False}
+        status = {"configured": True, "role": role,
+                  "realm": ad_command(["testparm", "-s", "--parameter-name=realm"]).stdout.strip(),
+                  "running": ad_command(["systemctl", "is-active", unit], check=False).returncode == 0}
+        if not status["running"]:
+            return status
+        if unit == "winbind":
+            status["trusted"] = ad_command(["net", "ads", "testjoin"], check=False).returncode == 0
+            return status
+        report = ad_command(["samba-tool", "drs", "showrepl", "127.0.0.1", "--json"], check=False)
+        if report.returncode:
+            status["replicationError"] = True
+        else:
+            neighbors = [item for item in json.loads(report.stdout)["repsFrom"] if not item.get("is deleted")]
+            status.update(partitions=len(neighbors), peers=len({item["DSA objectGUID"] for item in neighbors}),
+                          failures=sum(item["consecutive failures"] > 0 for item in neighbors),
+                          pending=sum(item["last success"] == "NTTIME(0)" for item in neighbors))
+        return status
+    if role not in ("", "standalone server"):
+        if action == "uninstall":
+            fail("This server has an Active Directory role. Demote the controller or leave the domain before uninstalling.")
+        fail("This system already has a domain role. Setup only creates a new domain on a standalone server.")
+    with open("/run/storage-console-ad-setup.lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fail("Another Active Directory setup is running.")
+        if action == "install":
+            if not installed:
+                ad_command(["apt-get", "-q", "-y", "-o", "DPkg::Lock::Timeout=120",
+                            "-o", "Dpkg::Options::=--force-confold", "install", "samba-ad-dc"], timeout=900)
+            return {"ok": True}
+        if action == "uninstall" and installed and ad_role() in ("", "standalone server"):
+            if request.get("confirm") is not True:
+                fail("Confirm removal of the Samba AD package.")
+            if ad_command(["systemctl", "is-active", "samba-ad-dc"], check=False).returncode == 0:
+                fail("Stop and demote the running domain controller before uninstalling.")
+            args = ["apt-get", "-q", "-y", "-o", "DPkg::Lock::Timeout=120", "remove", "samba-ad-dc"]
+            plan = ad_command([*args[:1], "-s", *args[1:]]).stdout.splitlines()
+            if any(line.startswith("Remv ") and line.split()[1] != "samba-ad-dc" for line in plan):
+                fail("APT would remove other packages too. Review the removal in a terminal.")
+            ad_command(args, timeout=900)
+            return {"ok": True}
+        if action == "provision" and installed and ad_role() == "standalone server":
+            return provision_directory(request)
+        fail("Install the Samba AD DC package first, and use a standalone server for provisioning.")
+
+
+def provision_directory(request):
+    if request.get("confirm") is not True:
+        fail("Confirm that this server will host a new domain.")
+    realm = request["realm"].lower()
+    domain = request["domain"].upper()
+    host = socket.gethostname().split(".")[0]
+    label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    if len(realm) > 200 or not re.fullmatch(rf"{label}(?:\.{label})+", realm):
+        fail("Enter a DNS domain such as lab.example.test.")
+    if not re.fullmatch(r"[A-Z][A-Z0-9-]{0,14}", domain) or not re.fullmatch(label, host.lower()) or len(host) > 15:
+        fail("Use a short domain name starting with a letter and a hostname of at most 15 characters.")
+    address = ipaddress.IPv4Address(request["address"])
+    forwarder = ipaddress.IPv4Address(request["forwarder"])
+    if any(ip.is_loopback or ip.is_unspecified or ip.is_multicast for ip in (address, forwarder)) or address == forwarder:
+        fail("Enter a LAN address and a different upstream DNS server.")
+    ips = json.loads(ad_command(["ip", "-j", "-4", "address", "show", "scope", "global"]).stdout)
+    if not any(info["local"] == str(address) and not info.get("dynamic") and info.get("valid_life_time") == 4294967295
+               for interface in ips for info in interface["addr_info"]):
+        fail("Configure a static IPv4 address on this server first.")
+    with socket.socket() as probe:
+        try:
+            probe.bind((str(address), 53))
+        except OSError:
+            fail("TCP port 53 is already in use on this address. Free it before setting up AD DNS.")
+    for path in ("/proc/self/uid_map", "/proc/self/gid_map"):
+        mappings = [list(map(int, line.split())) for line in Path(path).read_text().splitlines()]
+        if not any(start <= 3000000 and start + count >= 3008000 for start, _, count in mappings):
+            fail("This container cannot map Samba's SYSVOL IDs (3000000–3007999). Configure its UID/GID mappings on the host first.")
+    shares = ad_command(["testparm", "-s"]).stdout
+    if re.search(r"^\[(?!global\]|homes\]|printers\]|print\$\]).+\]$", shares, re.M | re.I):
+        fail("Existing Samba shares were found. Set up the domain on a fresh server.")
+    if ad_command(["pdbedit", "-L"]).stdout.strip():
+        fail("Existing Samba accounts were found. Set up the domain on a fresh server.")
+
+    password = ad_password(request)
+    base = Path(tempfile.mkdtemp(prefix="storage-console-ad-", dir="/var/lib"))
+    base.chmod(0o755)  # SYSVOL needs directory traversal; Samba protects its private database.
+    candidate = base / "etc" / "smb.conf"
+    candidate.parent.mkdir()
+    candidate.write_text(f"""[global]
+    netbios name = {host}
+    workgroup = {domain}
+    realm = {realm.upper()}
+    server role = active directory domain controller
+    interfaces = 127.0.0.1 {address}
+    bind interfaces only = yes
+    dns forwarder = {forwarder}
+    private dir = {base}/private
+    state directory = {base}/state
+    cache directory = {base}/cache
+    lock directory = {base}
+    binddns dir = {base}/bind-dns
+    vfs objects = dfs_samba4 acl_xattr xattr_tdb
+    xattr_tdb:file = {base}/private/xattr.tdb
+
+[sysvol]
+    path = {base}/state/sysvol
+    read only = no
+
+[netlogon]
+    path = {base}/state/sysvol/{realm}/scripts
+    read only = no
+""")
+    options = [f"--configfile={candidate}", "--color=never"]
+    ad_command(["samba-tool", "domain", "provision", f"--realm={realm.upper()}",
+                f"--domain={domain}", "--server-role=dc", "--dns-backend=SAMBA_INTERNAL",
+                f"--host-name={host}", f"--host-ip={address}", f"--targetdir={base}", *options], timeout=180)
+    ad_command(["samba-tool", "user", "setpassword", "Administrator", *options], text=f"{password}\n{password}\n")
+    ad_command(["samba-tool", "ntacl", "sysvolcheck", *options])
+    config = Path("/etc/samba/smb.conf")
+    backup = base / "smb.conf.previous"
+    shutil.copy2(config, backup)
+    units = ["smbd", "nmbd", "winbind"]
+    active = [unit for unit in units if ad_command(["systemctl", "is-active", unit], check=False).returncode == 0]
+    temporary = config.with_name("smb.conf.storage-console-new")
+    try:
+        if active:
+            ad_command(["systemctl", "stop", *active])
+        shutil.copy2(candidate, temporary)
+        temporary.replace(config)
+        ad_command(["systemctl", "start", "samba-ad-dc"])
+        for port in (53, 389):
+            for _ in range(30):
+                try:
+                    with socket.create_connection((str(address), port), timeout=1):
+                        break
+                except OSError:
+                    time.sleep(0.25)
+            else:
+                fail(f"The new domain controller did not listen on TCP port {port}.")
+        ad_command(["systemctl", "enable", "samba-ad-dc"])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        ad_command(["systemctl", "stop", "samba-ad-dc"], check=False)
+        shutil.copy2(backup, temporary)
+        temporary.replace(config)
+        if active:
+            ad_command(["systemctl", "start", *active])
+        raise
+    return {"ok": True, "realm": realm, "address": str(address)}
+
+
+def directory_profile(action, username, request):
+    import ldb
+    from samba.auth import system_session
+    from samba.param import LoadParm
+    from samba.samdb import SamDB
+
+    fields = ("givenName", "sn", "displayName", "mail", "description")
+    lp = LoadParm()
+    lp.load_default()
+    db = SamDB(lp=lp, session_info=system_session())
+    try:
+        rows = db.search(base=db.domain_dn(), scope=ldb.SCOPE_SUBTREE,
+                         expression=f"(&(objectCategory=person)(objectClass=user)(sAMAccountName={ldb.binary_encode(username)}))",
+                         attrs=list(fields))
+        if len(rows) != 1:
+            fail("Active Directory user not found.")
+        row = rows[0]
+        if action == "profile":
+            return {key: str(row[key][0]) if key in row else "" for key in fields}
+        changes = ldb.Message(row.dn)
+        for key in fields:
+            value = request[key]
+            if not isinstance(value, str) or len(value) > 256 or re.search(r"[\x00-\x1f\x7f]", value):
+                fail("Enter single-line profile fields of at most 256 characters.")
+            if value:
+                changes[key] = ldb.MessageElement(value, ldb.FLAG_MOD_REPLACE, key)
+            elif key in row:
+                changes[key] = ldb.MessageElement([], ldb.FLAG_MOD_DELETE, key)
+        if len(changes):
+            db.modify(changes)
+    except ldb.LdbError as error:
+        fail(str(error.args[-1]))
+    return {"ok": True}
+
+
+def directory_accounts(request):
+    need_root()
+    env = {"PATH": SAFE_PATH, "LC_ALL": "C.UTF-8", "HOME": "/root"}
+
+    def run(argv, text=""):
+        result = subprocess.run(argv, input=text, capture_output=True, text=True,
+                                env=env, timeout=30, start_new_session=True)
+        if result.returncode:
+            fail(result.stderr.strip() or "Samba could not complete the operation.")
+        return result.stdout.strip()
+
+    if run(["testparm", "-s", "--parameter-name=server role"]) != "active directory domain controller":
+        fail("Active Directory account management requires a Samba domain controller.")
+
+    def samba(*args, text=""):
+        return run(["samba-tool", *args, "--color=never"], text)
+
+    def name(key):
+        return name_from_value(request[key])
+
+    action = request["action"]
+    if action in ("profile", "update-profile"):
+        return directory_profile(action, name("name"), request)
+    if action == "list":
+        available = set(samba("user", "list", "--hide-disabled").splitlines())
+        return {
+            "domain": run(["testparm", "-s", "--parameter-name=workgroup"]),
+            "users": [{"name": user, "enabled": user in available} for user in samba("user", "list").splitlines()],
+            "groups": samba("group", "list").splitlines(),
+        }
+    if action == "csv-users":
+        users = samba("user", "list").splitlines()
+        groups = samba("group", "list").splitlines()
+        memberships = {user.casefold(): [] for user in users}
+        for group in groups:
+            for user in samba("group", "listmembers", name_from_value(group)).splitlines():
+                if user.casefold() in memberships:
+                    memberships[user.casefold()].append(group)
+        return {"users": [{"username": user, "groups": memberships[user.casefold()]} for user in users],
+                "groups": groups}
+    if action == "import-user":
+        username = name("name")
+        groups = request["groups"]
+        if not isinstance(groups, list) or len(groups) > 100:
+            fail("Invalid group list.")
+        actual = {group.casefold(): group for group in samba("group", "list").splitlines()}
+        selected = [actual.get(name_from_value(group).casefold()) for group in groups]
+        if None in selected:
+            fail("One or more groups no longer exist.")
+        import ldb
+        from samba.auth import system_session
+        from samba.param import LoadParm
+        from samba.samdb import SamDB
+        lp = LoadParm()
+        lp.load_default()
+        db = SamDB(lp=lp, session_info=system_session())
+        db.transaction_start()
+        try:
+            db.newuser(username, None, useusernameascn=True, setpassword=False)
+            for group in dict.fromkeys(selected):
+                db.add_remove_group_members(group, [username], add_members_operation=True)
+            db.transaction_commit()
+        except Exception as error:
+            db.transaction_cancel()
+            if isinstance(error, ldb.LdbError):
+                fail(str(error.args[-1]))
+            raise
+        return {"ok": True}
+    if action == "members":
+        return {"members": samba("group", "listmembers", name("name")).splitlines()}
+    if action in ("create-user", "password"):
+        password = ad_password(request)
+        # Samba prompts twice. Keep the password out of the process arguments and the audit log.
+        options = ["--must-change-at-next-login"] if request.get("mustChange") is True else []
+        samba("user", "create" if action == "create-user" else "setpassword",
+              name("name"), *options, text=f"{password}\n{password}\n")
+    elif action in ("enable", "disable"):
+        samba("user", action, name("name"))
+    elif action == "create-group":
+        samba("group", "add", name("name"))
+    elif action in ("add-member", "remove-member"):
+        samba("group", "addmembers" if action == "add-member" else "removemembers",
+              name("name"), name("member"))
+    else:
+        fail("Unknown Active Directory action.")
+    return {"ok": True}
+
+
+def name_from_value(value):
+    if not isinstance(value, str) or not re.fullmatch(r"(?!-)[^,=\\/\x00-\x1f\x7f]{1,128}", value) or value != value.strip():
+        fail("Enter a valid Active Directory account or group name.")
+    return value
+
+
+def users_csv(text):
+    need_root()
+    if len(text) > 1024 * 1024:
+        fail("CSV exceeds the 1 MiB limit.")
+    reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff")), strict=True)
+    headers = reader.fieldnames or []
+    allowed = {"username", "groups", "uid", "full_name", "home"}
+    if "username" not in headers or len(set(headers)) != len(headers) or set(headers) - allowed:
+        fail("CSV needs a username column. Optional columns: groups, uid, full_name, home.")
+    rows = []
+    for row in reader:
+        if len(rows) >= 500 or None in row or None in row.values():
+            fail("CSV must contain at most 500 users and the same number of fields in each row.")
+        rows.append({**row, "groups": list(dict.fromkeys(group.strip() for group in row.get("groups", "").split(";") if group.strip()))})
+    return {"users": rows}
+
+
 def main(args):
     if args == ["version"]:
         return {"version": VERSION}
@@ -440,6 +782,15 @@ def main(args):
         return logs_clear()
     if args == ["about"]:
         return about()
+    if args == ["directory"]:
+        return directory_accounts(json.loads(sys.stdin.read(65536) or "{}"))
+    if args == ["directory-setup"]:
+        return directory_setup(json.loads(sys.stdin.read(65536) or "{}"))
+    if args == ["users-csv"]:
+        try:
+            return users_csv(sys.stdin.read(1024 * 1024 + 1))
+        except csv.Error as error:
+            fail(f"Invalid CSV: {error}")
     if args == ["migrate"]:
         return migrate()
     if args == ["record"]:

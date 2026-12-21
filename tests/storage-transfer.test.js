@@ -6,7 +6,7 @@ const reject=code=>Promise.reject({exit_status:code,message:`exit ${code}`});
 const cockpit={
     spawn(argv, opts) {
         if(argv[0]==="/usr/local/sbin/cockpit-storage-console-runner") {
-            if(argv[1]==="version") return Promise.resolve(JSON.stringify({version:3}));
+            if(argv[1]==="version") return Promise.resolve(JSON.stringify({version:7}));
             if(argv[1]==="exec") { let done; const p=new Promise(r=>{done=r}); p.input=data=>{const q=JSON.parse(data); const inner=cockpit.spawn(q.argv,opts); if(q.input!==undefined&&inner.input) inner.input(q.input); done(inner)}; return p }
             if(argv[1]==="make-home") { calls.push(["make-home",...argv.slice(2)]); return Promise.resolve(JSON.stringify({made:argv[2]})) }
             const r=Promise.resolve(JSON.stringify({done:[]})); r.input=()=>{}; return r;

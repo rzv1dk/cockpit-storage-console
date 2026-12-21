@@ -93,7 +93,7 @@ const cockpit = {
             }
             if (argv[1] === "make-home") { calls.push(["make-home", ...argv.slice(2)]); return Promise.resolve(JSON.stringify({ made: argv[2] })); }
             if (argv[1] === "share-folder") { calls.push(["share-folder", ...argv.slice(2)]); return Promise.resolve(JSON.stringify({ folder: argv[2] })); }
-            const answers = { version: { version: 3 }, migrate: { done: [] }, record: { id: "x" }, "path-exists": { exists: false },
+            const answers = { version: { version: 7 }, migrate: { done: [] }, record: { id: "x" }, "path-exists": { exists: false },
                 "has-command": { found: true }, "write-setting": { saved: argv[2] } };
             if (answers[argv[1]]) {
                 const p = Promise.resolve(JSON.stringify(answers[argv[1]]));
@@ -142,6 +142,18 @@ ctx.sizes = { "/a": { state: "ok", bytes: 10000 }, "/z": { state: "ok", bytes: 2
 const current = { home: "/home/testuser", shell: "/usr/sbin/nologin", groups: [], primaryGroup: "testuser" };
 const change = { fullname: "Test", groups: [], shell: current.shell, homePath: "/srv/data1/testuser", createHome: false };
 const user = { name: "testuser", password: "test", shell: "/usr/sbin/nologin", groups: [], smb: true, home: true, uid: "1234" };
+
+assert.deepStrictEqual(Array.from(vm.runInContext(`(() => {
+    S.ids = { dc: true };
+    const accounts = [users[0], { ...users[0], directory: true }];
+    return ["all", "local", "domain"].map(type => {
+        S.accountType = type;
+        return accounts.filter(accountVisible).map(account => account.directory ? "AD" : "local").join(",");
+    });
+})()`, ctx)), ["local,AD", "local", "AD"]);
+vm.runInContext('S.ids = null; S.accountType = "all";', ctx);
+assert.equal(vm.runInContext(`accountTotals({dc: true, users: [1], groups: [1, 2]}, {users: [1, 2], groups: [1]}).users`, ctx), 3);
+assert.equal(vm.runInContext(`accountTotals({dc: true, users: [1], groups: [1, 2]}, {users: [1, 2], groups: [1]}).groups`, ctx), 3);
 
 (async () => {
     assert.strictEqual((await NAS.loadDataMounts()).length, 0);

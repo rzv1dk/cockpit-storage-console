@@ -102,6 +102,7 @@ PAGES.settings = () => {
                 h("p", {}, "Updates' notifications can tell you when the host health report shows a pool, disk or SMART problem, with the other plugins' alerts (Updates > Settings > Notifications)."),
                 h("div", { class: "row" }, btn("Open Notifications", () => cockpit.jump("/cockpit-updates/settings"))))),
         dataMountsPanel(),
+        directorySettingsPanel(),
         h("div", { class: "panel" },
             h("div", { class: "panel-title" }, icon("download"), "NAS-container dependencies",
                 h("span", { class: "spacer" }), btn("Refresh", () => load("deps"), { ic: "refresh" })),
@@ -121,6 +122,132 @@ PAGES.settings = () => {
         updatesPanel(),
     ];
 };
+
+function directorySettingsPanel() {
+    const directory = S.directory;
+    const setup = S.directorySetup;
+    const standalone = setup && ["", "standalone server"].includes(setup.role);
+    return h("div", { class: "panel" },
+        h("div", { class: "panel-title" }, icon("users"), "Active Directory"),
+        h("div", { class: "panel-body" },
+            errBanner("directory"),
+            errBanner("directorySetup"),
+            h("p", {}, directory ? `Domain: ${directory.domain}`
+                : S.ids?.dc ? "This server is a Samba domain controller. Enable administrative access to manage domain accounts."
+                    : "This server is not configured as a Samba domain controller."),
+            directory ? btn("Reset domain password…", directoryPasswordPicker) : null,
+            standalone ? btn(setup.installed ? "Set up a new domain…" : "Install Samba AD…",
+                setup.installed ? directoryProvisionModal : directoryInstallModal,
+                { kind: "primary", disabled: S.admin !== true }) : null,
+            standalone && setup.installed ? btn("Uninstall Samba AD…", () => confirmModal(
+                "Uninstall Samba AD", "Remove the Samba AD package from this standalone server? Configuration files will be retained.",
+                "Uninstall", async () => {
+                    await NAS.directorySetup("uninstall", { confirm: true });
+                    toast("Samba AD package removed.");
+                    await loadDirectorySetup();
+                }), { kind: "danger" }) : null,
+            setup?.role === "active directory domain controller" ?
+                helpText("To uninstall Samba AD here, demote this controller first. Package removal is blocked while it hosts the domain.") : null));
+}
+
+async function loadDirectorySetup() {
+    S.directorySetup = null;
+    delete S.err.directorySetup;
+    if (S.admin === true) {
+        try {
+            const setup = await NAS.directorySetup("status");
+            if (S.admin === true) S.directorySetup = setup;
+        } catch (e) { S.err.directorySetup = e.message; }
+    }
+    render();
+}
+
+function directoryInstallModal() {
+    confirmModal("Install Samba Active Directory",
+        "Install the Samba AD domain controller package from this server’s APT repositories? This does not create or join a domain.",
+        "Install", async () => {
+            await NAS.directorySetup("install");
+            toast("Samba AD package installed.");
+            await loadDirectorySetup();
+        });
+}
+
+function directoryProvisionModal() {
+    const m = { realm: "", domain: "", address: "", forwarder: "", password: "", confirmation: "", confirm: false };
+    openModal({
+        title: "Set up a new Active Directory domain", saveLabel: "Create domain",
+        render: () => h("div", { class: "form" },
+            h("p", { class: "full help" }, "This creates a new domain and switches this standalone Samba server to a domain controller. It does not join an existing domain."),
+            field("DNS domain", textIn(m, "realm", { placeholder: "lab.example.test" })),
+            field("Short domain name", textIn(m, "domain", { placeholder: "LAB" })),
+            field("Static server IPv4 address", textIn(m, "address")),
+            field("Upstream DNS IPv4 address", textIn(m, "forwarder")),
+            field("Domain Administrator password", h("input", { type: "password", autocomplete: "new-password", oninput: e => { m.password = e.target.value; } })),
+            field("Confirm password", h("input", { type: "password", autocomplete: "new-password", oninput: e => { m.confirmation = e.target.value; } })),
+            checkIn(m, "confirm", "I want this standalone server to become a controller for a new domain")),
+        onSave: async () => {
+            if (!m.password || m.password !== m.confirmation) throw new Error("Enter matching passwords.");
+            if (!m.confirm) throw new Error("Confirm that you want to create a new domain.");
+            const { realm, domain, address, forwarder, password, confirm } = m;
+            const result = await NAS.directorySetup("provision", { realm, domain, address, forwarder, password, confirm });
+            await NAS.recordChange(`Created Active Directory domain ${result.realm}`);
+            toast(`Created ${result.realm}. Configure this host and domain clients to use ${result.address} for AD DNS.`);
+            await load("ids", "services");
+            await loadDirectorySetup();
+        },
+    });
+}
+
+function directoryPasswordPicker() {
+    const m = { name: "" };
+    const dialog = openModal({
+        title: "Reset domain password", saveLabel: "Continue", size: "small",
+        render: () => field("Domain user", selectIn(m, "name", [["", "Choose a user"],
+            ...S.directory.users.map(user => [user.name, qualifiedAccount(user.name)]).sort((a, b) => a[0].localeCompare(b[0]))])),
+        onSave: () => {
+            const user = S.directory.users.find(user => user.name === m.name);
+            if (!user) throw new Error("Choose a domain user.");
+            dialog.close();
+            directoryPassword(user);
+        },
+    });
+}
+
+function accountTotals(ids, directory) {
+    if (!ids || (ids.dc && !directory)) return {};
+    return {
+        users: ids.users.length + (directory?.users.length ?? 0),
+        groups: ids.groups.length + (directory?.groups.length ?? 0),
+    };
+}
+
+function directoryHealthPanel() {
+    const health = S.directoryHealth;
+    if (health?.configured === false || (!health && !S.ids?.dc && !S.err.directoryHealth)) return null;
+    let label = "Unavailable", detail = "Enable administrative access to check domain health.", tone = "";
+    if (S.err.directoryHealth) detail = S.err.directoryHealth;
+    if (health?.configured) {
+        if (!health.running) {
+            label = "Stopped"; detail = "The local Active Directory service is not running."; tone = "bad";
+        } else if (health.trusted !== undefined) {
+            label = health.trusted ? "Healthy" : "Trust check failed";
+            detail = "Domain member · Winbind and machine-account trust"; tone = health.trusted ? "ok" : "bad";
+        } else if (health.replicationError) {
+            label = "Replication unavailable"; detail = "Samba is running but did not return replication status."; tone = "warn";
+        } else if (health.failures || health.pending) {
+            label = "Replication needs attention"; tone = "warn";
+            detail = `${health.failures} failed · ${health.pending} pending partition checks`;
+        } else {
+            label = health.partitions ? "Healthy" : "Running"; tone = "ok";
+            detail = health.partitions ? `${health.partitions} inbound partition checks passed · ${health.peers} peer(s)`
+                : "Domain controller · no replication peers reported";
+        }
+    }
+    return h("div", { class: "panel" },
+        h("div", { class: "panel-title" }, icon("users"), "Active Directory", " ", badge(label, tone),
+            h("span", { class: "spacer" }), btn("Refresh", () => loadDirectoryHealth().then(render), { disabled: S.admin !== true })),
+        h("div", { class: "panel-body" }, health?.realm ? h("p", {}, `Domain: ${health.realm}`) : null, h("p", {}, detail)));
+}
 
 function dataMountsPanel() {
     return h("div", { class: "panel" },
@@ -333,18 +460,22 @@ PAGES.overview = () => {
     if (S.admin === true && S.changes === null && !S.busy.changes && !S.err.changes) setTimeout(() => void loadChanges());
     const recent = (S.changes?.entries || []).slice(0, 6);
     const services = (S.services || []).filter(s => s.installed);
+    const totals = accountTotals(S.ids, S.directory);
     return [
         pageHead("Overview", "Who can access this NAS, what they can see, and how its file services and disks are doing."),
         adminBanner(),
         unhealthy.length ? h("div", { class: "banner bad" }, icon("warn"), h("div", { class: "txt" }, h("b", {}, "Storage problem: "),
             unhealthy.map(p => `${p.name} (${p.state})`).join(", "), ". ", h("a", { href: "#/health", onclick: e => { e.preventDefault(); cockpit.location.go(["health"]) } }, "See Storage Health"))) : null,
         Kit.tiles([
-            { icon: icon("user"), color: "blue", label: "Users", value: count(S.ids?.users.length), sub: `accounts · ${count(S.ids?.groups.length)} groups`, onclick: go("users") },
+            { icon: icon("user"), color: "blue", label: "Users", value: count(totals.users),
+                sub: S.ids?.dc && !S.directory ? (S.admin === true ? "Domain totals unavailable" : "Domain totals require administrative access")
+                    : `accounts · ${count(totals.groups)} groups`, onclick: go("users") },
             { icon: icon("folder"), color: "amber", label: "Shared folders", value: count(S.shares?.shares.length), sub: "SMB shares", onclick: go("shares") },
             { icon: icon("smb"), color: !smb ? "slate" : running(smb) ? "green" : "amber", label: "Win/Mac (SMB)", value: state(smb), sub: "Samba", onclick: go("smb") },
             { icon: icon("nfs"), color: !nfs ? "slate" : running(nfs) ? "green" : "slate", label: "NFS", value: state(nfs), sub: `${count(S.nfs?.exports.length)} exports`, onclick: go("nfs") },
             { icon: icon("disk"), color: !S.health ? "slate" : unhealthy.length ? "red" : "green", label: "Storage health",
               value: !S.health ? "Unknown" : unhealthy.length ? "Problem" : "Healthy", sub: S.health ? `${pools.length} host pool${pools.length === 1 ? "" : "s"}` : "no host report", onclick: go("health") }], "Status"),
+        directoryHealthPanel(),
         h("div", { class: "cols ov-cols" },
             h("div", { class: "panel" }, h("div", { class: "panel-title" }, icon("log"), "Recent changes"),
                 recent.length ? h("table", { class: "grid" }, h("tbody", {}, recent.map(e => h("tr", { class: "click", onclick: go("logs") },

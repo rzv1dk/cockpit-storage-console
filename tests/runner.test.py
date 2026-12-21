@@ -49,6 +49,10 @@ with tempfile.TemporaryDirectory() as folder:
     assert helper("has-command", "sh")[1] == {"found": True}
     assert helper("has-command", "no-such-command-here")[1] == {"found": False}
     assert helper("has-command", "sh; rm -rf /")[0] == 1
+    assert helper("users-csv", stdin='username,groups\r\nalice,"Domain Users;SMB Test Users"\r\nbob,\r\n') == (
+        0, {"users": [{"username": "alice", "groups": ["Domain Users", "SMB Test Users"]},
+                      {"username": "bob", "groups": []}]})
+    assert helper("users-csv", stdin='username,groups\r\nalice,"missing quote\r\n')[0] == 1
     # exec: only the programs Storage Console uses; their output, errors and exit status come straight back.
     def run(argv, stdin=None, **extra):
         return subprocess.run(["python3", str(runner), "exec"], input=json.dumps({"argv": argv, "input": stdin, **extra}),

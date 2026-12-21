@@ -15,8 +15,13 @@ function route() {
     S.page = PAGES[p] ? p : "overview";
     render();
     if (S.page === "smb" && S.admin === true) load("smbProtocol");
-    if (S.page === "settings") load("updateSchedule");
+    if (S.page === "settings") {
+        load("updateSchedule");
+        void loadDirectorySetup();
+    }
     if (S.page === "logs" && S.admin === true) void loadChanges();
+    if (["overview", "users", "groups", "settings"].includes(S.page)) void loadDirectory().then(render);
+    if (S.page === "overview") void loadDirectoryHealth().then(render);
 }
 
 function watchSuperuser() {
@@ -28,6 +33,7 @@ function watchSuperuser() {
             if (was !== S.admin) {
                 if (S.admin === true) NAS.ensureHelper().catch(e => toast(e.message, true));
                 load();
+                if (S.page === "settings") void loadDirectorySetup();
             }
         };
         proxy.wait(update);
