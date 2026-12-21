@@ -45,14 +45,25 @@ const NAS = (() => {
     const RUNNER_VERSION = 11;
     const helper = async (args, opts = {}) => JSON.parse(await run([RUNNER, ...args], opts));
     let helperReady = null;
+    /* The helper is backward compatible: one at least as new as this page is used as it is. After an update, a page
+       still open from before finds a newer helper (or a newer bundled one) and asks to be reloaded, instead of failing. */
+    let staleNotice = false;
+    const noticeStale = () => {
+        if (staleNotice) return;
+        staleNotice = true;
+        if (typeof toast === "function") toast("Storage Console was updated. Reload the page (Ctrl+Shift+R) to use the new version.", true);
+    };
     function ensureHelper() {
         if (!helperReady) helperReady = (async () => {
             const current = await helper(["version"]).then(r => r.version, () => 0);
-            if (current !== RUNNER_VERSION) {
+            if (current > RUNNER_VERSION) noticeStale();
+            if (current < RUNNER_VERSION) {
                 const response = await fetch("cockpit-storage-console-runner", { cache: "no-store" });
                 const text = response.ok ? await response.text() : "";
-                if (!text.startsWith("#!/usr/bin/python3") || !text.includes(`\n# version: ${RUNNER_VERSION}\n`))
-                    fail("The bundled root helper is missing or doesn't match this version. Reinstall Storage Console.");
+                const bundled = Number((/\n# version: (\d+)\n/.exec(text) || [])[1] || 0);
+                if (!text.startsWith("#!/usr/bin/python3") || bundled < RUNNER_VERSION)
+                    fail("The bundled root helper is missing or older than this page. Reinstall Storage Console.");
+                if (bundled > RUNNER_VERSION) noticeStale();
                 await run(["install", "-d", "-m", "0755", "/usr/local/sbin"], { direct: true });
                 await cockpit.file(RUNNER, { superuser: "require" }).replace(text);
                 await run(["chmod", "0755", RUNNER], { direct: true });

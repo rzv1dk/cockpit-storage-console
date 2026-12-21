@@ -78,7 +78,7 @@ window.baseStub = (argv, input) => {
     if (cmd === "curl") return argv[argv.length - 1].includes("api.github.com") ? JSON.stringify({tag_name: "v0.1.0"}) : "9.9.9\n";
     if (cmd === "test" && a2 === "/usr/local/sbin/cockpit-plugins-update") return "";
     if (cmd === "/usr/local/sbin/cockpit-storage-console-runner") {
-        if (a1 === "version") return JSON.stringify({version: 11});
+        if (a1 === "version") return JSON.stringify({version: window.stubHelperVersion || 11});
         if (a1 === "directory-setup") {
             const action = JSON.parse(input).action;
             if (action === "status") return JSON.stringify(window.stubDC ? {installed: true, role: "active directory domain controller", hostname: "nas"}
@@ -415,6 +415,16 @@ with tempfile.TemporaryDirectory() as folder:
         page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
         run_domain(page, base)
         page.close()
+        # After an update, a page still open from before meets a newer helper: it keeps working and asks for a reload.
+        stale = browser.new_page(viewport={"width": 1280, "height": 900})
+        stale.on("pageerror", lambda e: errors.append(f"{e}"))
+        stale.add_init_script(f"window.stubFiles = {json.dumps(dict(FILES))};\nwindow.stubDC = true;\nwindow.stubHelperVersion = 99;\n"
+                              f"window.stubDirectory = {json.dumps(DIRECTORY)};\n" + SERVER)
+        stale.goto(f"{base}?load=stale#/users")
+        stale.wait_for_selector("text=LAB\\ada", timeout=10000)
+        stale.wait_for_selector(".ck-toast >> text=Storage Console was updated", timeout=10000)
+        assert stale.locator(".banner.bad").count() == 0, stale.locator(".banner.bad").all_inner_texts()
+        stale.close()
         locked = browser.new_page(viewport={"width": 1280, "height": 900})
         locked.add_init_script("window.limitedAccess = true;")
         locked.goto(f"{base}?load=locked#/users")
