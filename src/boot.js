@@ -20,7 +20,10 @@ function route() {
         void loadDirectorySetup();
     }
     if (S.page === "logs" && S.admin === true) void loadChanges();
-    if (["overview", "users", "groups", "settings"].includes(S.page)) void loadDirectory().then(render);
+    if (["overview", "users", "groups", "settings", "shares", ...DIRECTORY_PAGES].includes(S.page)) void loadDirectory().then(render);
+    if (S.page === "domain" && S.admin === true) void loadDomainPage();
+    if (S.page === "dns" && S.admin === true) void loadDns();
+    if (["policies", "ous"].includes(S.page) && S.admin === true) void loadPolicies();
     if (S.page === "overview") void loadDirectoryHealth().then(render);
 }
 

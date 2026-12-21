@@ -48,12 +48,21 @@ jobs:
       - name: Active Directory against a real Samba domain controller
         run: |
           sudo DEBIAN_FRONTEND=noninteractive apt-get -qq update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y samba-ad-dc python3-samba >/dev/null
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y samba-ad-dc python3-samba smbclient winbind >/dev/null
           sudo systemctl stop smbd nmbd winbind samba-ad-dc 2>/dev/null || true
           sudo mv /etc/samba/smb.conf /etc/samba/smb.conf.packaged
           sudo samba-tool domain provision --realm=LAB.EXAMPLE.TEST --domain=LAB --server-role=dc --host-name=dc1 \
             --dns-backend=SAMBA_INTERNAL --adminpass="Ci-$(openssl rand -hex 12)-Aa1!" >/dev/null
-          sudo STORAGE_CONSOLE_AD_TEST=1 /usr/bin/python3 tests/directory.test.py
+          # The domain's DNS needs port 53, which the runner's own resolver holds; it's given back afterwards.
+          sudo systemctl stop systemd-resolved
+          sudo systemctl unmask samba-ad-dc
+          sudo systemctl start samba-ad-dc
+          sleep 10
+          status=0
+          sudo STORAGE_CONSOLE_AD_TEST=1 /usr/bin/python3 tests/directory.test.py || status=$?
+          sudo systemctl stop samba-ad-dc
+          sudo systemctl start systemd-resolved
+          exit $status
 
       - name: Run simulated safety tests
         run: |
@@ -147,4 +156,4 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" build/*.deb build/*.tar.gz build/install.sh build/SHA256SUMS \
             --title "Storage Console $GITHUB_REF_NAME" --generate-notes \
-            --notes "Automated tests passed, including browser tests of the interface and domain account management against a real Samba AD domain controller. Setting up a new domain has not been tested end to end. The host health collector is optional and must be installed separately after review."
+            --notes "Automated tests passed, including browser tests of every page and the Active Directory helper against a real, running Samba AD domain controller. Setting up, joining, leaving, demoting, removing and restoring a domain have not been tested end to end. The host health collector is optional and must be installed separately after review."

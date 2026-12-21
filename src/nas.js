@@ -42,7 +42,7 @@ const NAS = (() => {
     /* The root helper (cockpit-storage-console-runner): settings files, change records and a few checks.
        It ships beside this file and is installed as root when missing or out of date. */
     const RUNNER = "/usr/local/sbin/cockpit-storage-console-runner";
-    const RUNNER_VERSION = 8;
+    const RUNNER_VERSION = 9;
     const helper = async (args, opts = {}) => JSON.parse(await run([RUNNER, ...args], opts));
     let helperReady = null;
     function ensureHelper() {
@@ -151,7 +151,7 @@ const NAS = (() => {
     const updateDirectoryUser = (name, fields) => directory("update-user", { name, ...fields });
     const setDirectoryPassword = (name, password, mustChange = false) => directory("password", { name, password, mustChange });
     const deleteDirectoryUser = name => directory("delete-user", { name });
-    const createDirectoryGroup = (name, members = []) => directory("create-group", { name, members });
+    const createDirectoryGroup = (name, members = [], fields = {}) => directory("create-group", { name, members, ...fields });
     const setDirectoryGroupMembers = (name, members) => directory("set-members", { name, members });
     const deleteDirectoryGroup = name => directory("delete-group", { name });
     async function importDirectoryUsers(rows) {
@@ -165,6 +165,36 @@ const NAS = (() => {
         }
         return results;
     }
+    const directoryCall = (command, action, fields = {}) => ensureHelper().then(() => helper([command], { input: JSON.stringify({ action, ...fields }) }));
+    const directoryDns = (action, fields) => directoryCall("directory-dns", action, fields);
+    const directoryGpo = (action, fields) => directoryCall("directory-gpo", action, fields);
+    const directoryDc = (action, fields) => directoryCall("directory-dc", action, fields);
+    // Changes, recorded below like every other change.
+    const unlockDirectoryUser = name => directory("unlock", { name });
+    const makeDirectoryHome = name => directory("make-home", { name });
+    const createOu = fields => directory("create-ou", fields);
+    const updateOu = (dn, fields) => directory("update-ou", { dn, ...fields });
+    const deleteOu = dn => directory("delete-ou", { dn });
+    const moveDirectoryObject = (name, ou) => directory("move", { name, ou });
+    const updateDirectoryGroup = (name, fields) => directory("update-group", { name, ...fields });
+    const createComputer = fields => directory("create-computer", fields);
+    const changeComputer = (name, action) => directory(`${action}-computer`, { name });
+    const savePasswordPolicy = policy => directory("password-policy", { policy });
+    const assignUnixIds = () => directory("assign-unix-ids");
+    const saveDirectorySettings = settings => directoryDc("settings", { settings });
+    const changeDnsRecord = (action, fields) => directoryDns(action, fields);
+    const changeDnsZone = (action, zone) => directoryDns(action, { zone });
+    const changePolicy = (action, fields) => directoryGpo(action, fields);
+    const backupDomain = () => directoryDc("backup");
+    const deleteDomainBackup = name => directoryDc("delete-backup", { name });
+    const restoreDomain = fields => directoryDc("restore", fields);
+    const replicateNow = () => directoryDc("replicate");
+    const fixSysvol = () => directoryDc("fix-sysvol");
+    const demoteController = fields => directoryDc("demote", fields);
+    const removeDomain = fields => directoryDc("remove-domain", fields);
+    const joinDomainController = fields => directorySetup("join-dc", { ...fields, confirm: true });
+    const joinDomainMember = fields => directorySetup("join-member", { ...fields, confirm: true });
+    const leaveDomain = fields => directorySetup("leave", fields);
     const installDirectory = () => directorySetup("install");
     const uninstallDirectory = () => directorySetup("uninstall", { confirm: true });
     const provisionDirectory = fields => directorySetup("provision", { ...fields, confirm: true });
@@ -1708,6 +1738,22 @@ const NAS = (() => {
         deleteDirectoryGroup: a => `deleted domain group ${who(a)}`, importDirectoryUsers: () => "imported domain users",
         installDirectory: () => "installed Samba AD", uninstallDirectory: () => "removed Samba AD",
         provisionDirectory: a => `created Active Directory domain ${a?.realm || ""}`,
+        unlockDirectoryUser: a => `unlocked domain user ${who(a)}`, makeDirectoryHome: a => `made the home folder of domain user ${who(a)}`,
+        createOu: a => `created organisational unit ${who(a)}`, updateOu: a => `changed organisational unit ${String(a).split(",")[0].slice(3)}`,
+        deleteOu: a => `deleted organisational unit ${String(a).split(",")[0].slice(3)}`,
+        moveDirectoryObject: (a, ou) => `moved ${who(a)} to ${String(ou || "").split(",")[0].replace(/^(OU|CN)=/, "")}`,
+        updateDirectoryGroup: a => `changed domain group ${who(a)}`, createComputer: a => `created computer account ${who(a)}`,
+        changeComputer: (a, action) => `${{ enable: "enabled", disable: "disabled", reset: "reset", delete: "deleted" }[action] || action} computer ${who(a)}`,
+        savePasswordPolicy: () => "changed the domain password policy", assignUnixIds: () => "gave domain accounts Unix IDs",
+        saveDirectorySettings: () => "changed the Active Directory settings",
+        changeDnsRecord: (action, a) => `${{ "add-record": "added", "update-record": "changed", "delete-record": "deleted" }[action] || action} DNS record ${a?.name || ""} ${a?.type || ""} in ${a?.zone || ""}`,
+        changeDnsZone: (action, zone) => `${action === "create-zone" ? "created" : "deleted"} DNS zone ${zone}`,
+        changePolicy: (action, a) => `${{ create: "created", rename: "renamed", delete: "deleted", link: "linked", unlink: "unlinked", "add-drive": "added a drive map to", "remove-drive": "removed a drive map from", backup: "backed up" }[action] || action} group policy ${a?.name || a?.guid || ""}`,
+        backupDomain: () => "backed up the Active Directory domain", deleteDomainBackup: a => `deleted domain backup ${who(a)}`,
+        restoreDomain: a => `restored the Active Directory domain from ${a?.name || "a backup"}`, replicateNow: () => "replicated the domain now",
+        fixSysvol: () => "reset SYSVOL permissions", demoteController: () => "demoted this domain controller",
+        removeDomain: () => "removed the Active Directory domain", joinDomainController: a => `joined ${a?.realm || "a domain"} as a domain controller`,
+        joinDomainMember: a => `joined ${a?.realm || "a domain"} as a member`, leaveDomain: () => "left the domain",
     };
     /* Details for a record: the arguments, without anything secret. */
     const SECRET = /pass(word)?|secret|token|key/i;
@@ -1725,7 +1771,10 @@ const NAS = (() => {
     };
     const RECORDED = { createUser, updateUser, deleteUser, setLinuxPassword, setSambaPassword, setSambaEnabled, createGroup, setGroupMembers, deleteGroup, saveShare, deleteShare, saveNfs, switchNfs, serviceAction, installService, saveBinding, saveSmbProtocol, saveSmbSigning, saveHealthFeed, saveDataMounts, installDependency, importUsers,
         createDirectoryUser, updateDirectoryUser, setDirectoryPassword, deleteDirectoryUser, createDirectoryGroup, setDirectoryGroupMembers,
-        deleteDirectoryGroup, importDirectoryUsers, installDirectory, uninstallDirectory, provisionDirectory };
+        deleteDirectoryGroup, importDirectoryUsers, installDirectory, uninstallDirectory, provisionDirectory,
+        unlockDirectoryUser, makeDirectoryHome, createOu, updateOu, deleteOu, moveDirectoryObject, updateDirectoryGroup, createComputer,
+        changeComputer, savePasswordPolicy, assignUnixIds, saveDirectorySettings, changeDnsRecord, changeDnsZone, changePolicy, backupDomain,
+        deleteDomainBackup, restoreDomain, replicateNow, fixSysvol, demoteController, removeDomain, joinDomainController, joinDomainMember, leaveDomain };
     const R = Object.fromEntries(Object.entries(RECORDED).map(([name, fn]) => [name, recorded(name, fn)]));
 
     return {
@@ -1740,7 +1789,7 @@ const NAS = (() => {
         listDirs, loadHostHealth, healthFeedPath, saveHealthFeed, homeBases, loadChassis, folderPermissions, loadDataMounts, saveDataMounts,
         loadDependencies, installDependency, latestGithubRelease, compareRelease, updateScheduleStatus, saveUpdateSchedule,
         exportUsers, exportShares, validateUserImport, previewUserImport, importUsers,
-        ensureHelper, recordChange, changes, change, about,
+        ensureHelper, recordChange, changes, change, about, directoryDns, directoryGpo, directoryDc,
         ...R,
     };
 })();

@@ -78,18 +78,38 @@ window.baseStub = (argv, input) => {
     if (cmd === "curl") return argv[argv.length - 1].includes("api.github.com") ? JSON.stringify({tag_name: "v0.1.0"}) : "9.9.9\n";
     if (cmd === "test" && a2 === "/usr/local/sbin/cockpit-plugins-update") return "";
     if (cmd === "/usr/local/sbin/cockpit-storage-console-runner") {
-        if (a1 === "version") return JSON.stringify({version: 8});
+        if (a1 === "version") return JSON.stringify({version: 9});
         if (a1 === "directory-setup") {
             const action = JSON.parse(input).action;
             if (action === "status") return JSON.stringify(window.stubDC ? {installed: true, role: "active directory domain controller", hostname: "nas"}
                 : {installed: false, role: "standalone server", hostname: "nas"});
             if (action === "health") return JSON.stringify(window.stubDC ? {configured: true, role: "active directory domain controller", realm: "LAB.EXAMPLE.TEST", running: true, partitions: 0, peers: 0, failures: 0, pending: 0}
                 : {configured: false});
+            if (action === "checks") return JSON.stringify({checks: [
+                {id: "service", label: "Domain controller service", state: "ok", detail: "samba-ad-dc is running"},
+                {id: "sysvol", label: "SYSVOL permissions", state: "warn", detail: "Wrong permissions on policy files"}]});
             throw new Error(`Unexpected directory setup action: ${action}`);
+        }
+        if (["directory-dns", "directory-gpo", "directory-dc"].includes(a1) && window.stubDC) {
+            const request = JSON.parse(input);
+            (window.directoryCalls = window.directoryCalls || []).push({command: a1, ...request});
+            const answers = {
+                "directory-dns": {zones: {zones: [{name: "lab.example.test", reverse: false}, {name: "_msdcs.lab.example.test", reverse: false}], realm: "lab.example.test"},
+                    records: {names: [{name: "@", children: 0, records: [{type: "A", data: "192.0.2.13", ttl: 900}]},
+                                      {name: "nas", children: 0, records: [{type: "A", data: "192.0.2.20", ttl: 900}]}]}},
+                "directory-gpo": {list: {policies: [
+                    {guid: "{31B2F340-016D-11D2-945F-00C04FB984F9}", name: "Default Domain Policy", builtin: true, links: [{container: "DC=lab,DC=example,DC=test", label: "Whole domain"}], drives: []},
+                    {guid: "{11111111-2222-3333-4444-555555555555}", name: "Office drives", builtin: false, links: [{container: "OU=Staff,DC=lab,DC=example,DC=test", label: "Staff"}],
+                     drives: [{letter: "S:", path: "\\\\nas\\Shared", label: "Shared"}]}]}},
+                "directory-dc": {controllers: {controllers: [{name: "NAS", dns: "nas.lab.example.test", site: "Default-First-Site-Name", self: true}], partitions: 0, neighbors: []},
+                    backups: {backups: [{name: "samba-backup-lab.example.test-2026-12-20.tar.bz2", size: 1708465, at: 1797800000}], settings: {}}},
+            };
+            return JSON.stringify(answers[a1][request.action] || {ok: true});
         }
         if (a1 === "directory" && window.stubDC) {
             const request = JSON.parse(input);
             (window.directoryCalls = window.directoryCalls || []).push(request);
+            if (request.action === "password-policy") return JSON.stringify({complexity: "on", historyLength: 24, minLength: 7, minAge: 1, maxAge: 42, lockoutDuration: 30, lockoutThreshold: 0, lockoutReset: 30});
             if (request.action === "list") return JSON.stringify(window.stubDirectory);
             if (request.action === "profile") return JSON.stringify({givenName: "Ada", sn: "Lab", displayName: "Ada Lab", mail: "", description: ""});
             return JSON.stringify({ok: true});
@@ -183,17 +203,29 @@ def run(page, base, chassis):
 
 
 DIRECTORY = {
-    "domain": "LAB",
+    "domain": "LAB", "realm": "LAB.EXAMPLE.TEST", "base": "DC=lab,DC=example,DC=test",
+    "settings": {"unixIds": True, "idStart": 10000, "homeBase": "/srv/data1/homes", "homeShare": "homes", "homeDrive": "H:", "autoHome": False,
+                 "backupFolder": "/srv/data1/ad-backups", "backupKeep": 14, "backupSchedule": "daily", "backupTime": "02:30", "backupWeekday": 0, "alerts": False},
+    "ous": [{"dn": "OU=Domain Controllers,DC=lab,DC=example,DC=test", "name": "Domain Controllers", "label": "Domain Controllers", "description": "",
+             "ou": "DC=lab,DC=example,DC=test", "ouLabel": ""},
+            {"dn": "OU=Staff,DC=lab,DC=example,DC=test", "name": "Staff", "label": "Staff", "description": "People", "ou": "DC=lab,DC=example,DC=test", "ouLabel": ""}],
+    "computers": [{"name": "NAS", "account": "NAS$", "dns": "nas.lab.example.test", "os": "Samba", "enabled": True, "controller": True, "lastLogon": 1797800000,
+                   "builtin": True, "ou": "OU=Domain Controllers,DC=lab,DC=example,DC=test", "ouLabel": "Domain Controllers"},
+                  {"name": "FRONTDESK", "account": "FRONTDESK$", "dns": "frontdesk.lab.example.test", "os": "Windows 11 Pro", "enabled": True, "controller": False,
+                   "lastLogon": 1797800000, "builtin": False, "ou": "OU=Staff,DC=lab,DC=example,DC=test", "ouLabel": "Staff"}],
     "users": [
-        {"name": "Administrator", "fullname": "", "builtin": True, "enabled": True, "primaryGroup": "Domain Users",
-         "groups": ["Domain Admins", "Domain Users"]},
-        {"name": "ada", "fullname": "Ada Lab", "builtin": False, "enabled": True, "primaryGroup": "Domain Users",
-         "groups": ["Domain Users", "Media Team"]},
+        {"name": "Administrator", "fullname": "", "builtin": True, "enabled": True, "locked": False, "primaryGroup": "Domain Users",
+         "groups": ["Domain Admins", "Domain Users"], "ou": "CN=Users,DC=lab,DC=example,DC=test", "ouLabel": "Users", "uid": "", "gid": "",
+         "lastLogon": 1797800000, "passwordSet": 1797000000, "passwordExpires": None, "expires": None},
+        {"name": "ada", "fullname": "Ada Lab", "builtin": False, "enabled": True, "locked": True, "primaryGroup": "Domain Users",
+         "groups": ["Domain Users", "Media Team"], "ou": "OU=Staff,DC=lab,DC=example,DC=test", "ouLabel": "Staff", "uid": "10001", "gid": "10000",
+         "shell": "/bin/bash", "unixHome": "/srv/data1/homes/ada", "lastLogon": None, "passwordSet": 1797000000, "passwordExpires": 1800000000, "expires": None,
+         "homeDirectory": "", "homeDrive": ""},
     ],
     "groups": [
-        {"name": "Domain Admins", "builtin": True, "description": "", "members": ["Administrator"], "primaryOf": []},
-        {"name": "Domain Users", "builtin": True, "description": "", "members": ["Administrator", "ada"], "primaryOf": ["Administrator", "ada"]},
-        {"name": "Media Team", "builtin": False, "description": "Media library", "members": ["ada"], "primaryOf": []},
+        {"name": "Domain Admins", "builtin": True, "description": "", "members": ["Administrator"], "primaryOf": [], "scope": "Global", "security": True, "ou": "CN=Users,DC=lab,DC=example,DC=test", "ouLabel": "Users", "memberGroups": []},
+        {"name": "Domain Users", "builtin": True, "description": "", "members": ["Administrator", "ada"], "primaryOf": ["Administrator", "ada"], "scope": "Global", "security": True, "ou": "CN=Users,DC=lab,DC=example,DC=test", "ouLabel": "Users", "memberGroups": []},
+        {"name": "Media Team", "builtin": False, "description": "Media library", "members": ["ada"], "primaryOf": [], "scope": "Universal", "security": True, "ou": "OU=Staff,DC=lab,DC=example,DC=test", "ouLabel": "Staff", "memberGroups": []},
     ],
 }
 
@@ -220,6 +252,7 @@ def run_domain(page, base):
     # Users count in the sidebar includes domain accounts (2 local + 2 domain).
     assert page.locator(".sidebar a.active .count").inner_text() == "4", page.locator(".sidebar a.active .count").inner_text()
     row.locator("button:text-is('Edit')").click()
+    page.click(".modal .tabs button:text-is('Account')")
     page.wait_for_selector(".modal >> text=Allow sign-in to the domain", timeout=5000)
     page.locator(".modal label.check", has_text="Allow sign-in").locator("input").uncheck()
     page.click(".modal button:text-is('Save')")
@@ -244,12 +277,68 @@ def run_domain(page, base):
     shots(page, "settings-domain")
     page.goto(f"{base}?load=dc4#/overview")
     page.wait_for_selector("text=Domain controller · no replication peers reported", timeout=10000)
+    # The Active Directory section: every page opens, and an action on each is recorded.
+    assert page.locator(".sidebar .sec:text-is('Active Directory')").count() == 1
+    page.goto(f"{base}?load=dc5#/domain")
+    page.wait_for_selector("text=Fix SYSVOL permissions", timeout=10000)
+    page.wait_for_selector("text=samba-backup-lab.example.test-2026-12-20.tar.bz2", timeout=10000)
+    shots(page, "domain")
+    page.click("button:text-is('Back up now')")
+    page.wait_for_timeout(300)
+    collect()
+    page.goto(f"{base}?load=dc6#/ous")
+    page.wait_for_selector("td >> text=Staff", timeout=10000)
+    shots(page, "ous")
+    page.click("button:has-text('Create organisational unit')")
+    page.fill(".modal input[type=text]", "Sales")
+    page.click(".modal button:text-is('Create')")
+    page.wait_for_selector(".modal", state="detached", timeout=5000)
+    collect()
+    page.goto(f"{base}?load=dc7#/computers")
+    page.wait_for_selector("text=FRONTDESK", timeout=10000)
+    shots(page, "computers")
+    assert page.locator("tr", has_text="FRONTDESK").locator("button").all_inner_texts() == ["Edit", "Reset", "Delete"]
+    assert page.locator("tr", has_text="nas.lab.example.test").locator("button").count() == 0
+    page.goto(f"{base}?load=dc8#/dns")
+    page.wait_for_selector("td >> text=192.0.2.20", timeout=10000)
+    shots(page, "dns")
+    page.click("button:has-text('Add record')")
+    page.locator(".modal input[type=text]").first.fill("printer")
+    page.locator(".modal input[type=text]").nth(1).fill("192.0.2.40")
+    page.click(".modal button:text-is('Add')")
+    page.wait_for_selector(".modal", state="detached", timeout=5000)
+    collect()
+    page.goto(f"{base}?load=dc9#/policies")
+    page.wait_for_selector("text=Office drives", timeout=10000)
+    page.wait_for_selector("text=Lock out after", timeout=10000)
+    shots(page, "policies")
+    page.locator("tr", has_text="Office drives").locator("button:text-is('Edit')").click()
+    page.click(".modal .tabs button:text-is('Drive maps')")
+    page.locator(".modal input[placeholder]").first.fill("\\\\nas\\Media")
+    page.click(".modal button:text-is('Add drive')")
+    page.wait_for_timeout(300)
+    page.keyboard.press("Escape")
+    collect()
+    page.goto(f"{base}?load=dc10#/users")
+    page.wait_for_selector("text=Locked out", timeout=10000)
+    page.locator("tr", has_text="LAB\\ada").locator("button:text-is('Edit')").click()
+    page.click(".modal .tabs button:text-is('Account')")
+    page.click(".modal button:text-is('Unlock')")
+    page.wait_for_timeout(300)
+    page.keyboard.press("Escape")
+    collect()
     update = next(c for c in calls if c["action"] == "update-user")
     assert update["name"] == "ada" and update["enabled"] is False and update["groups"] == ["Media Team"], update
     assert {"action": "delete-user", "name": "ada"} in calls, calls
     members = next(c for c in calls if c["action"] == "set-members")
     assert members["name"] == "Media Team" and sorted(members["members"]) == ["Administrator", "ada"], members
-    for title in ("changed domain user ada", "deleted domain user ada", "changed the members of domain group Media Team"):
+    for command, action in (("directory-dc", "backup"), ("directory-dns", "add-record"), ("directory-gpo", "add-drive")):
+        assert any(c.get("command") == command and c["action"] == action for c in calls), (command, action, calls)
+    assert any(c["action"] == "create-ou" and c["name"] == "Sales" for c in calls), calls
+    assert any(c["action"] == "unlock" and c["name"] == "ada" for c in calls), calls
+    for title in ("changed domain user ada", "deleted domain user ada", "changed the members of domain group Media Team",
+                  "backed up the Active Directory domain", "created organisational unit Sales", "added DNS record printer A in lab.example.test",
+                  "added a drive map to group policy Office drives", "unlocked domain user ada"):
         assert title in records, (title, records)
     assert not page.locator(".banner.bad").all_inner_texts()
 

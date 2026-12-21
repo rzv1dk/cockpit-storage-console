@@ -127,27 +127,76 @@ function directorySettingsPanel() {
     const directory = S.directory;
     const setup = S.directorySetup;
     const standalone = setup && ["", "standalone server"].includes(setup.role);
+    const member = setup?.role === "member server";
     const installing = S.installing.has("samba-ad-dc");
+    const off = S.admin !== true;
     return h("div", { class: "panel" },
         h("div", { class: "panel-title" }, icon("domain"), "Active Directory", " ",
-            setup ? badge(setup.role === "active directory domain controller" ? "Domain controller" : setup.role === "member server" ? "Domain member"
-                : setup.installed ? "Installed, no domain" : "Not installed", setup.role === "active directory domain controller" ? "ok" : "") : null),
+            setup ? badge(setup.role === "active directory domain controller" ? "Domain controller" : member ? (setup.trusted ? "Domain member" : "Domain member: trust failed")
+                : setup.installed ? "Installed, no domain" : "Not set up", setup.role === "active directory domain controller" || (member && setup.trusted) ? "ok" : member ? "bad" : "") : null),
         errBanner("directory"),
         errBanner("directorySetup"),
         h("div", { class: "panel-body" },
-            h("p", {}, directory ? `This server is the domain controller for ${directory.domain}. Domain users and groups are on the Users and User Groups pages, beside local accounts.`
-                : S.ids?.dc ? "This server is a Samba domain controller."
-                    : setup?.installed ? "Samba AD is installed. Set up a new domain to make this server its domain controller."
-                        : "Make this server the domain controller of a new Samba Active Directory domain, so Windows and Mac computers can sign in with domain accounts."),
+            h("p", {}, directory ? `This server is a domain controller for ${directory.realm} (${directory.domain}). Domain users and groups are on the Users and User Groups pages, beside local accounts; the domain itself is under Active Directory in the sidebar.`
+                : member ? `This server is a member of ${setup.realm} (${setup.workgroup}). Domain users and groups can be given access to its shared folders.`
+                    : S.ids?.dc ? "This server is a Samba domain controller."
+                        : "Make this server the controller of a new domain, another controller of an existing one, or a member file server of an existing domain."),
             h("div", { class: "row" },
-                directory ? btn("Open domain users", () => { S.accountType = "domain"; cockpit.location.go(["users"]) }) : null,
+                directory ? btn("Open the domain", () => cockpit.location.go(["domain"]), { kind: "primary" }) : null,
+                member ? btn("Leave the domain…", () => adminModal("Leave the domain", `Leave ${setup.realm}? Domain accounts lose access to this server's shares; local accounts keep theirs.`,
+                    "Leave", fields => NAS.leaveDomain(fields), "Left the domain"), { kind: "danger", disabled: off }) : null,
                 standalone && !setup.installed ? btn(installing ? "Installing…" : "Install Samba AD", directoryInstallModal,
-                    { kind: "primary", ic: "download", disabled: S.admin !== true || S.installing.size > 0 }) : null,
-                standalone && setup.installed ? btn("Set up a new domain…", directoryProvisionModal, { kind: "primary", disabled: S.admin !== true }) : null,
-                standalone && setup.installed ? btn("Uninstall Samba AD", directoryUninstallModal, { kind: "danger", disabled: S.admin !== true }) : null),
+                    { ic: "download", disabled: off || S.installing.size > 0 }) : null,
+                standalone && setup.installed ? btn("Set up a new domain…", directoryProvisionModal, { kind: "primary", disabled: off }) : null,
+                standalone && setup.installed ? btn("Join as a domain controller…", () => directoryJoinModal(true), { disabled: off }) : null,
+                standalone ? btn("Join a domain as a member…", () => directoryJoinModal(false), { disabled: off }) : null,
+                standalone && setup.installed ? btn("Uninstall Samba AD", directoryUninstallModal, { kind: "danger", disabled: off }) : null),
             setup?.role === "active directory domain controller"
-                ? h("p", { class: "help" }, "Samba AD can't be uninstalled while this server hosts the domain. Demote the controller in a terminal first.") : null,
-            standalone ? h("p", { class: "help" }, "Setup creates a new domain only; it doesn't join an existing one. It needs a static IPv4 address, a free DNS port (53) and, in an unprivileged LXC, UID/GID mappings that cover 3000000–3007999.") : null));
+                ? h("p", { class: "help" }, "To stop being a domain controller, use the Domain page.") : null,
+            standalone ? h("p", { class: "help" }, "A domain controller needs Samba AD installed, a static IPv4 address, a free DNS port (53) and, in an unprivileged LXC, UID/GID mappings that cover 3000000–3007999. A member only needs to reach the domain's controllers.") : null));
+}
+
+/* A dialog asking for a domain administrator's name and password, for joining, leaving and demoting. */
+function adminModal(title, message, label, action, done) {
+    const m = { adminUser: "Administrator", adminPassword: "" };
+    openModal({
+        title, size: "small", saveLabel: label, kind: "danger solid",
+        render: () => h("div", { class: "form" }, h("p", { class: "full" }, message),
+            field("Domain administrator", textIn(m, "adminUser", { autocomplete: "off" })),
+            field("Password", h("input", { type: "password", autocomplete: "current-password", oninput: e => { m.adminPassword = e.target.value } }))),
+        onSave: async () => { await action(m); toast(done); await load(); await loadDirectorySetup() },
+    });
+}
+
+function directoryJoinModal(controller) {
+    const m = { realm: "", domain: "", server: "", address: "", forwarder: "", adminUser: "Administrator", adminPassword: "", confirm: false };
+    openModal({
+        title: controller ? "Join a domain as a domain controller" : "Join a domain as a member", saveLabel: "Join",
+        render: () => h("div", { class: "form" },
+            h("p", { class: "full help" }, controller
+                ? "This server becomes another controller of an existing domain: it copies the whole directory and shares the load. Use it so the domain survives losing one controller."
+                : "This file server joins an existing domain, so domain users and groups can be given access to its shared folders. Its local accounts stay."),
+            field("DNS domain", textIn(m, "realm", { placeholder: "lab.example.test", spellcheck: "false" })),
+            field("Short domain name", textIn(m, "domain", { placeholder: "LAB", spellcheck: "false" })),
+            field("A domain controller's address", textIn(m, "server", { placeholder: "192.168.1.10", spellcheck: "false" })),
+            controller ? [
+                field("This server's static IPv4 address", textIn(m, "address", { placeholder: "192.168.1.11", spellcheck: "false" })),
+                field("Upstream DNS IPv4 address", textIn(m, "forwarder", { placeholder: "192.168.1.1", spellcheck: "false" })),
+            ] : null,
+            field("Domain administrator", textIn(m, "adminUser", { autocomplete: "off" })),
+            field("Password", h("input", { type: "password", autocomplete: "current-password", oninput: e => { m.adminPassword = e.target.value } }),
+                helpText("Used once to join, then forgotten. Never recorded.")),
+            checkIn(m, "confirm", controller ? "I want this server to become a controller of this domain" : "I want this server to join this domain")),
+        onSave: async () => {
+            if (!m.confirm) throw new Error("Confirm that you want to join the domain.");
+            const { realm, domain, server, address, forwarder, adminUser, adminPassword } = m;
+            if (controller) await NAS.joinDomainController({ realm, domain, server, address, forwarder, adminUser, adminPassword });
+            else await NAS.joinDomainMember({ realm, domain, server, adminUser, adminPassword });
+            toast(controller ? `This server is now a controller of ${realm}` : `Joined ${realm}`);
+            await load("ids", "services");
+            await loadDirectorySetup();
+        },
+    });
 }
 
 async function loadDirectorySetup() {

@@ -231,26 +231,27 @@ function directoryGroupPicker(m, primary = "") {
     const groups = S.directory.groups.filter(g => g.name !== primary);
     return h("div", { class: "pick" }, groups.map(g => h("label", { class: "check" },
         h("input", { type: "checkbox", checked: m.groups.has(g.name), onchange: e => e.target.checked ? m.groups.add(g.name) : m.groups.delete(g.name) }),
-        g.name, ADMIN_GROUPS.includes(g.name) ? h("span", { class: "muted" }, "(domain admin rights)") : null)));
+        g.name, ADMIN_GROUPS.includes(g.name) ? h("span", { class: "muted" }, "(domain admin rights)") : !g.security ? h("span", { class: "muted" }, "(distribution)") : null)));
 }
 
 function directoryUserModal(user) {
     const isNew = !user;
-    const m = isNew
-        ? { name: "", displayName: "", password: "", confirm: "", mustChange: true, groups: new Set() }
-        : null;
+    const settings = S.directory.settings;
     const save = async values => {
+        const unix = values.uid || values.shell || values.unixHome ? { uid: values.uid, shell: values.shell, unixHome: values.unixHome } : undefined;
         if (isNew) {
             if (!values.password || values.password !== values.confirm) throw new Error("Passwords don't match.");
-            await NAS.createDirectoryUser(values.name, { ...values, groups: [...values.groups] });
-            toast(`User ${qualifiedAccount(values.name)} created`);
+            const r = await NAS.createDirectoryUser(values.name, { ...values, groups: [...values.groups], unix });
+            toast(`User ${qualifiedAccount(values.name)} created${r?.home ? `; home folder ${r.home}` : ""}`);
         } else {
-            await NAS.updateDirectoryUser(user.name, { ...values, groups: [...values.groups] });
+            const { givenName, sn, displayName, mail, description, enabled, expires, ou } = values;
+            await NAS.updateDirectoryUser(user.name, { givenName, sn, displayName, mail, description, expires, groups: [...values.groups],
+                ...(user.builtin ? {} : { enabled, ou }), ...(unix && (settings.unixIds || user.uid) ? { unix } : {}) });
             toast(`User ${qualifiedAccount(user.name)} updated`);
         }
         await load("ids");
     };
-    const form = values => h("div", { class: "form" },
+    const general = values => h("div", { class: "form" },
         field("Username", isNew ? textIn(values, "name", { autocomplete: "off", spellcheck: "false" })
             : h("input", { type: "text", value: qualifiedAccount(user.name), readOnly: true }),
             isNew ? helpText("Can't be changed later.") : null),
@@ -264,22 +265,55 @@ function directoryUserModal(user) {
         isNew ? [
             field("Password", h("input", { type: "password", autocomplete: "new-password", oninput: e => values.password = e.target.value })),
             field("Confirm password", h("input", { type: "password", autocomplete: "new-password", oninput: e => values.confirm = e.target.value })),
+            field("Options", h("div", { class: "checks" }, checkIn(values, "mustChange", "Require a password change at next sign-in"),
+                settings.homeBase ? checkIn(values, "home", `Make a home folder in ${settings.homeBase}`) : null)),
         ] : null,
+        user?.builtin ? null : field("Organisational unit", selectIn(values, "ou", ouOptions("user"))));
+    const groupsTab = values => h("div", { class: "form" },
         field("User groups", directoryGroupPicker(values, user?.primaryGroup || "Domain Users"),
-            helpText(`Always a member of ${user?.primaryGroup || "Domain Users"}, its primary group.`)),
-        field("Options", h("div", { class: "checks" }, isNew
-            ? checkIn(values, "mustChange", "Require a password change at next sign-in")
-            : user.builtin ? helpText("Built-in account: sign-in stays as it is.")
-                : checkIn(values, "enabled", "Allow sign-in to the domain"))));
-    const open = values => openModal({
-        title: isNew ? "Create domain user" : `Edit user – ${qualifiedAccount(user.name)}`,
-        saveLabel: isNew ? "Create" : "Save",
-        render: () => form(values),
-        onSave: () => save(values),
-    });
-    if (isNew) return open(m);
-    NAS.directory("profile", { name: user.name }).then(profile => open({ ...profile, enabled: user.enabled,
-        groups: new Set(user.groups.filter(g => g !== user.primaryGroup)) }), e => toast(e.message, true));
+            helpText(`Always a member of ${user?.primaryGroup || "Domain Users"}, its primary group.`)));
+    const account = values => h("div", { class: "form" },
+        user.locked ? h("div", { class: "full banner warn" }, icon("lock"), h("div", { class: "txt" }, "Locked out after too many wrong passwords. ",
+            btn("Unlock", async () => { await NAS.unlockDirectoryUser(user.name); toast(`Unlocked ${qualifiedAccount(user.name)}`); user.locked = false; await load("ids") }))) : null,
+        field("Sign-in", user.builtin ? helpText("Built-in account: sign-in stays as it is.") : checkIn(values, "enabled", "Allow sign-in to the domain")),
+        field("Account expires", h("div", { class: "row" }, h("input", { type: "date", value: values.expires, oninput: e => { values.expires = e.target.value } }),
+            values.expires ? btn("Never", () => { values.expires = ""; dialog.draw() }) : null), helpText("Empty: never. The account stops working at the end of this day.")),
+        field("Last signed in", h("div", {}, dateText(user.lastLogon)), helpText("Updated by the domain every week or two, so it can be a few days behind.")),
+        field("Password set", h("div", {}, dateText(user.passwordSet))),
+        field("Password expires", h("div", {}, user.passwordExpires ? dateText(user.passwordExpires) : "Never")));
+    const unixTab = values => h("div", { class: "form" },
+        field("UID", h("input", { type: "number", min: 1000, value: values.uid, placeholder: "Next free", oninput: e => { values.uid = e.target.value } })),
+        field("Primary GID", h("div", {}, user?.gid || `${user?.primaryGroup || "Domain Users"}'s, given when saved`)),
+        field("Login shell", selectIn(values, "shell", ["/bin/bash", "/bin/sh", "/usr/bin/zsh", "/usr/sbin/nologin", "/bin/false"].map(x => [x, x]))),
+        field("Unix home folder", textIn(values, "unixHome", { placeholder: `${settings.homeBase || "/home"}/${user?.name || "name"}`, spellcheck: "false" })),
+        helpText("Linux servers that read Unix IDs from the domain use these for this account."));
+    const home = () => h("div", { class: "form" },
+        field("Home folder", h("div", {}, settings.homeBase ? `${settings.homeBase}/${user.name}` : "Choose where home folders go on the Domain page.")),
+        field("Home drive", h("div", {}, user.homeDirectory ? `${user.homeDrive} ${user.homeDirectory}` : "Not set")),
+        field("", h("div", { class: "row" }, btn("Make home folder", async () => {
+            const r = await NAS.makeDirectoryHome(user.name); toast(`Home folder ${r.home} ready`); await load("ids");
+        }, { disabled: !settings.homeBase || S.admin !== true }))),
+        helpText("Made if missing, owned by the user and private (0700). Existing files aren't touched."));
+    let dialog;
+    const open = values => {
+        dialog = openModal({
+            title: isNew ? "Create domain user" : `Edit user – ${qualifiedAccount(user.name)}`,
+            saveLabel: isNew ? "Create" : "Save",
+            tabs: [
+                { id: "general", label: "General", render: () => general(values) },
+                { id: "groups", label: "Groups", render: () => groupsTab(values) },
+                { id: "account", label: "Account", hidden: isNew, render: () => account(values) },
+                { id: "unix", label: "Unix", hidden: !settings.unixIds && !user?.uid, render: () => unixTab(values) },
+                { id: "home", label: "Home folder", hidden: isNew, render: () => home() },
+            ],
+            onSave: () => save(values),
+        });
+    };
+    if (isNew) return open({ name: "", displayName: "", password: "", confirm: "", mustChange: true, home: settings.autoHome, groups: new Set(),
+        ou: `CN=Users,${S.directory.base}`, uid: "", shell: "/bin/bash", unixHome: "" });
+    NAS.directory("profile", { name: user.name }).then(profile => open({ ...profile, enabled: user.enabled, expires: isoDay(user.expires), ou: user.ou,
+        uid: user.uid, shell: user.shell || "/bin/bash", unixHome: user.unixHome, groups: new Set(user.groups.filter(g => g !== user.primaryGroup)) }),
+    e => toast(e.message, true));
 }
 
 function directoryPasswordModal(user) {
@@ -327,14 +361,15 @@ PAGES.users = () => {
                     h("th", {}))),
                 h("tbody", {}, rows.map(u => u.directory ? h("tr", { class: S.sel.users.has(adKey(u.name)) ? "sel" : "" },
                     selCell("users", adKey(u.name), u.builtin),
-                    h("td", {}, h("div", { class: "name" }, qualifiedAccount(u.name)), u.builtin ? h("div", { class: "sub" }, "Built-in account") : null),
+                    h("td", {}, h("div", { class: "name" }, qualifiedAccount(u.name)), h("div", { class: "sub" }, [u.builtin ? "Built-in account" : null, u.ouLabel !== "Users" ? u.ouLabel : null,
+                        u.expires && u.expires * 1000 < Date.now() ? "Expired" : null].filter(Boolean).join(" · ") || null)),
                     h("td", {}, badge("Domain", "info")),
                     h("td", {}, u.fullname || "—"),
                     h("td", { class: "muted" }, "—"),
                     h("td", { class: "muted" }, "—"),
                     h("td", {}, h("div", { class: "tags" }, u.groups.filter(g => g !== u.primaryGroup).map(g => badge(g, ADMIN_GROUPS.includes(g) ? "warn" : "")))),
                     h("td", {}, "Domain sign-in"),
-                    h("td", {}, u.enabled ? badge("Enabled", "ok") : badge("Disabled", "bad")),
+                    h("td", {}, u.locked ? badge("Locked out", "bad") : u.enabled ? badge("Enabled", "ok") : badge("Disabled", "bad")),
                     accountActions(
                         btn("Edit", () => directoryUserModal(u)),
                         btn("Password", () => directoryPasswordModal(u)),
@@ -500,23 +535,39 @@ function deleteUsers(keys) {
 function directoryGroupModal(g) {
     const isNew = !g;
     const primary = new Set(g?.primaryOf || []);
-    const m = { name: g?.name || "", members: new Set(g?.members || []) };
+    const m = { name: g?.name || "", members: new Set(g?.members || []), description: g?.description || "",
+        scope: g?.scope || "Global", security: g ? g.security : true, ou: g?.ou || `CN=Users,${S.directory.base}` };
+    const picker = (items, label) => items.length ? h("div", { class: "pick" }, items.map(item => h("label", { class: "check" },
+        h("input", { type: "checkbox", checked: m.members.has(item.name), disabled: primary.has(item.name),
+            onchange: e => e.target.checked ? m.members.add(item.name) : m.members.delete(item.name) }),
+        item.name, item.fullname ? h("span", { class: "muted" }, item.fullname) : null,
+        primary.has(item.name) ? h("span", { class: "muted" }, "(primary group)") : null))) : helpText(`No ${label} yet.`);
     openModal({
         title: isNew ? "Create domain group" : `Edit group – ${qualifiedAccount(g.name)}`,
         saveLabel: isNew ? "Create" : "Save",
-        render: () => h("div", { class: "form" },
-            field("Group name", isNew ? textIn(m, "name", { autocomplete: "off", spellcheck: "false" })
-                : h("input", { type: "text", value: qualifiedAccount(g.name), readOnly: true })),
-            ADMIN_GROUPS.includes(g?.name) ? h("div", { class: "full banner warn" }, icon("warn"),
-                h("div", { class: "txt" }, "Members of this group have administrator rights across the domain.")) : null,
-            field("Members", S.directory.users.length ? h("div", { class: "pick" }, S.directory.users.map(u => h("label", { class: "check" },
-                h("input", { type: "checkbox", checked: m.members.has(u.name), disabled: primary.has(u.name),
-                    onchange: e => e.target.checked ? m.members.add(u.name) : m.members.delete(u.name) }),
-                u.name, u.fullname ? h("span", { class: "muted" }, u.fullname) : null,
-                primary.has(u.name) ? h("span", { class: "muted" }, "(primary group)") : null))) : helpText("No users yet."))),
+        tabs: [
+            { id: "members", label: "Members", render: () => h("div", { class: "form" },
+                isNew ? field("Group name", textIn(m, "name", { autocomplete: "off", spellcheck: "false" })) : null,
+                ADMIN_GROUPS.includes(g?.name) ? h("div", { class: "full banner warn" }, icon("warn"),
+                    h("div", { class: "txt" }, "Members of this group have administrator rights across the domain.")) : null,
+                field("Users", picker(S.directory.users, "users")),
+                field("Groups", picker(S.directory.groups.filter(x => x.name !== g?.name), "groups"),
+                    helpText("Members of a group in this group are members too."))) },
+            { id: "general", label: "General", render: redraw => h("div", { class: "form" },
+                field("Description", textIn(m, "description", { maxlength: 256 })),
+                field("Scope", isNew ? selectIn(m, "scope", [["Global", "Global"], ["Domain", "Domain local"], ["Universal", "Universal"]])
+                    : h("div", {}, g.scope === "Domain" ? "Domain local" : g.scope)),
+                field("Type", isNew ? selectIn(m, "security", [["true", "Security (can be given permissions)"], ["false", "Distribution (lists only)"]].map(([v, l]) => [v, l]), redraw)
+                    : h("div", {}, g.security ? "Security" : "Distribution")),
+                g?.builtin ? null : field("Organisational unit", selectIn(m, "ou", ouOptions("user")))) },
+        ],
         onSave: async () => {
-            if (isNew) await NAS.createDirectoryGroup(m.name, [...m.members]);
-            else await NAS.setDirectoryGroupMembers(g.name, [...m.members]);
+            if (isNew) await NAS.createDirectoryGroup(m.name, [...m.members], { description: m.description, scope: m.scope, security: String(m.security) !== "false", ou: m.ou });
+            else {
+                await NAS.setDirectoryGroupMembers(g.name, [...m.members]);
+                if (m.description !== g.description || (!g.builtin && m.ou !== g.ou))
+                    await NAS.updateDirectoryGroup(g.name, { description: m.description, ...(g.builtin ? {} : { ou: m.ou }) });
+            }
             toast(isNew ? `Group ${qualifiedAccount(m.name)} created` : `Group ${qualifiedAccount(g.name)} updated`);
             await load("ids");
         },
@@ -543,8 +594,9 @@ PAGES.groups = () => {
                 h("tbody", {}, rows.map(g => g.directory ? h("tr", { class: S.sel.groups.has(adKey(g.name)) ? "sel" : "" },
                     selCell("groups", adKey(g.name), g.builtin),
                     h("td", {}, h("div", { class: "name" }, qualifiedAccount(g.name)),
-                        ADMIN_GROUPS.includes(g.name) ? h("div", { class: "sub" }, "Built-in – domain admin rights")
-                            : g.builtin ? h("div", { class: "sub" }, "Built-in group") : g.description ? h("div", { class: "sub" }, g.description) : null),
+                        h("div", { class: "sub" }, [ADMIN_GROUPS.includes(g.name) ? "Built-in – domain admin rights" : g.builtin ? "Built-in" : g.description,
+                            `${g.scope === "Domain" ? "Domain local" : g.scope} ${g.security ? "security" : "distribution"} group`,
+                            g.ouLabel !== "Users" && g.ouLabel !== "Builtin" ? g.ouLabel : null].filter(Boolean).join(" · "))),
                     h("td", {}, badge("Domain", "info")),
                     h("td", { class: "muted" }, "—"),
                     h("td", {}, h("div", { class: "tags" }, g.members.length ? g.members.map(m => badge(m)) : h("span", { class: "muted" }, "—"))),

@@ -1,7 +1,7 @@
 /* Storage Console – UI. Plain DOM; user data only ever goes into text nodes. */
 "use strict";
 
-const STORAGE_CONSOLE_VERSION = "0.8.9";
+const STORAGE_CONSOLE_VERSION = "0.9.0";
 
 /* ---------------- tiny DOM helpers ---------------- */
 
@@ -51,6 +51,9 @@ const ICONS = {
     info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5h.01"/>',
     up: '<path d="M12 19V5M6 11l6-6 6 6"/>',
     download: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',
+    tree: '<rect x="3" y="3" width="7" height="5" rx="1"/><rect x="14" y="10" width="7" height="5" rx="1"/><rect x="14" y="17" width="7" height="4" rx="1"/><path d="M6.5 8v11h7.5M6.5 12.5h7.5"/>',
+    pc: '<rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M9 20h6M12 16v4"/>',
+    globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.7 5.6 3.7 9s-1.2 6.4-3.7 9c-2.5-2.6-3.7-5.6-3.7-9S9.5 5.6 12 3z"/>',
     domain: '<rect x="9" y="3" width="6" height="5" rx="1"/><rect x="3" y="16" width="6" height="5" rx="1"/><rect x="15" y="16" width="6" height="5" rx="1"/><path d="M12 8v4M6 16v-4h12v4"/>',
 };
 function icon(name) {
@@ -149,7 +152,7 @@ const S = {
     chassis: null,
     chassisSelection: null,
     sel: { users: new Set(), groups: new Set(), shares: new Set() },
-    q: { users: "", groups: "", shares: "" },
+    q: { users: "", groups: "", shares: "", ous: "", computers: "", dns: "" },
     accountType: "all",
     directory: null,
     directoryHealth: null,
@@ -169,11 +172,13 @@ async function load(...what) {
     await Promise.all(what.map(async k => {
         try { S[k] = await fns[k](); delete S.err[k] } catch (e) { S.err[k] = e.message; S[k] = S[k] || null }
     }));
-    if (what.includes("ids") && ["overview", "users", "groups", "settings"].includes(S.page)) {
+    if (what.includes("ids") && ["overview", "users", "groups", "settings", ...DIRECTORY_PAGES].includes(S.page)) {
         await Promise.all([loadDirectory(), S.page === "overview" ? loadDirectoryHealth() : null]);
     }
     render();
 }
+
+const DIRECTORY_PAGES = ["domain", "ous", "computers", "dns", "policies"];
 
 async function loadDirectoryHealth() {
     if (S.admin !== true) {
@@ -279,15 +284,19 @@ async function act(fn, ok, ...reload) {
 const NAV = [
     ["", [["overview", "Overview", "grid"]]],
     ["Privilege", [["users", "Users", "user"], ["groups", "User Groups", "users"], ["shares", "Shared Folders", "folder"]]],
+    ["Active Directory", [["domain", "Domain", "domain"], ["ous", "Org Units", "tree"], ["computers", "Computers", "pc"], ["dns", "DNS", "globe"], ["policies", "Policies", "shield"]]],
     ["File Services", [["smb", "Win/Mac (SMB)", "smb"], ["nfs", "NFS", "nfs"], ["services", "Service Status", "power"], ["health", "Storage Health", "disk"]]],
     ["System", [["logs", "Logs", "log"], ["settings", "Settings", "gear"]]],
 ];
+/* The Active Directory section shows only on a domain controller. */
+const navSections = () => NAV.filter(([sec]) => sec !== "Active Directory" || S.ids?.dc);
 
 function counts() {
     return {
         users: S.ids && S.ids.users.length + (S.directory?.users.length ?? 0),
         groups: S.ids && S.ids.groups.length + (S.directory?.groups.length ?? 0),
         shares: S.shares?.shares.length, nfs: S.nfs?.exports.length,
+        ous: S.directory?.ous.length, computers: S.directory?.computers.length,
     };
 }
 
@@ -308,7 +317,7 @@ function render() {
             iconBtn("refresh", "Reload", () => load())),
         S.admin === false ? h("div", { class: "main locked-main" }, Kit.lockScreen("Storage Console", "manages this server's accounts, passwords and shared folders"))
         : h("div", { class: "main" },
-            h("nav", { class: "sidebar" }, NAV.map(([sec, items]) => [
+            h("nav", { class: "sidebar" }, navSections().map(([sec, items]) => [
                 sec ? h("div", { class: "sec" }, sec) : null,
                 items.map(([id, label, ic]) => h("a", {
                     class: S.page === id ? "active" : "", href: `#/${id}`,
