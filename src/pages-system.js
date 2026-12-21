@@ -164,7 +164,10 @@ function adminModal(title, message, label, action, done) {
         render: () => h("div", { class: "form" }, h("p", { class: "full" }, message),
             field("Domain administrator", textIn(m, "adminUser", { autocomplete: "off" })),
             field("Password", h("input", { type: "password", autocomplete: "current-password", oninput: e => { m.adminPassword = e.target.value } }))),
-        onSave: async () => { await action(m); toast(done); await load(); await loadDirectorySetup() },
+        onSave: async () => {
+            await action(m); toast(done); await load(); await loadDirectorySetup();
+            if (S.page === "domain") await loadDomainPage();
+        },
     });
 }
 
@@ -297,25 +300,71 @@ function directoryHealthPanel() {
         h("div", { class: "panel-body" }, health?.realm ? h("p", {}, `Domain: ${health.realm}`) : null, h("p", {}, detail)));
 }
 
+/* Expected data mounts: the folders where data lives, each checked to be really mounted (and, optionally, to be the
+   filesystem type expected) before Storage Console offers it or makes home folders there. */
 function dataMountsPanel() {
+    const list = S.mounts;
+    const off = S.admin !== true || !list;
+    const save = async (next, message) => {
+        await NAS.saveDataMounts(next.filter(m => !m.invalid).map(({ path, type }) => ({ path, type })));
+        toast(message);
+        await load("mounts");
+    };
+    const status = m => m.invalid ? badge("Can't be read", "bad")
+        : m.mounted ? badge(`Mounted (${m.actual})`, "ok")
+            : m.actual ? badge(`${m.actual}, expected ${m.type}`, "bad")
+                : m.missing ? badge("Folder missing", "bad") : badge("Not mounted", "bad");
     return h("div", { class: "panel" },
-        h("div", { class: "panel-title" }, icon("folder"), "Expected data mounts"),
-        h("div", { class: "panel-body" }, errBanner("mounts"),
-            S.mounts?.length ? S.mounts.map(({ path, type, actual, mounted }) =>
-                h("div", {}, h("code", {}, path), " ", badge(mounted ? `Mounted (${actual})`
-                    : actual ? `Found ${actual}; expected ${type}` : "Not mounted", mounted ? "ok" : "bad")))
-                : helpText("No data mounts configured."),
-            helpText("Configured paths appear in folder pickers when mounted. Home-folder changes under these paths require the expected mount."),
-            btn("Configure data mounts", () => {
-                const form = { mounts: (S.mounts || []).map(({ path, type }) => type ? `${path} | ${type}` : path).join("\n") };
-                openModal({
-                    title: "Expected data mounts", saveLabel: "Save",
-                    render: () => h("div", { class: "form" }, field("Mounts", textareaIn(form, "mounts",
-                        { placeholder: "/srv/data | ext4\n/mnt/archive" }),
-                        helpText("One absolute mount path per line. Add | and a filesystem type to check for that type."))),
-                    onSave: async () => { await NAS.saveDataMounts(form.mounts); await load("mounts"); },
-                });
-            }, { disabled: S.admin !== true || !S.mounts || !!S.err.mounts })));
+        h("div", { class: "panel-title" }, icon("folder"), "Expected data mounts", h("span", { class: "spacer" }),
+            btn("Check again", () => load("mounts"), { ic: "refresh" }),
+            btn("Add data mount", () => dataMountModal(null, list || [], save), { kind: "primary", ic: "plus", disabled: off })),
+        errBanner("mounts"),
+        !list ? (S.err.mounts ? null : loading()) : list.length ? h("table", { class: "grid" },
+            h("thead", {}, h("tr", {}, h("th", {}, "Folder"), h("th", {}, "Expected type"), h("th", {}, "Status"), h("th", {}, "Disk"), h("th", {}, "Free"), h("th", {}))),
+            h("tbody", {}, list.map(m => h("tr", {},
+                h("td", {}, h("div", { class: "name mono" }, m.path), m.real ? h("div", { class: "sub" }, `Link to ${m.real}`) : null,
+                    m.invalid ? h("div", { class: "sub" }, "Not a valid line: remove it and add the mount again.") : null),
+                h("td", {}, m.type || h("span", { class: "muted" }, "Any")),
+                h("td", {}, status(m)),
+                h("td", { class: "mono" }, m.source || "—"),
+                h("td", {}, m.size ? `${fmtBytes(m.avail)} of ${fmtBytes(m.size)}` : "—"),
+                h("td", { class: "act" },
+                    m.invalid ? null : btn("Edit", () => dataMountModal(m, list, save), { disabled: off }),
+                    btn("Remove", () => confirmModal("Remove data mount", `Stop expecting ${m.path}? Its files aren't touched; it's no longer offered in folder pickers.`, "Remove",
+                        () => save(list.filter(x => x !== m), `Stopped expecting ${m.path}`)), { kind: "danger", disabled: off }))))))
+            : h("div", { class: "empty" }, "No data mounts yet. Add the folders where your data disks are mounted."),
+        h("div", { class: "panel-body" }, h("p", { class: "help" },
+            "Mounted ones appear in folder pickers. Home folders, shared folders and domain backups under them are only made while the mount is there, so nothing is written to the system disk by mistake.")));
+}
+
+async function dataMountModal(current, list, save) {
+    let found = [];
+    try { found = await NAS.listMountPoints() } catch (_) { /* typed by hand instead */ }
+    const taken = new Set(list.filter(m => m !== current).map(m => m.path));
+    const choices = found.filter(f => !taken.has(f.path));
+    const m = { path: current?.path || choices[0]?.path || "", type: current?.type ?? choices[0]?.type ?? "", pick: current ? "" : choices[0]?.path || "" };
+    const typeOf = path => found.find(f => f.path === path)?.type || "";
+    openModal({
+        title: current ? `Edit data mount – ${current.path}` : "Add data mount", saveLabel: current ? "Save" : "Add",
+        render: redraw => h("div", { class: "form" },
+            !current && choices.length ? field("Mounted now", selectIn(m, "pick", [...choices.map(f => [f.path, `${f.path} — ${f.type}, ${fmtBytes(f.size)} (${f.source})`]), ["", "Another folder…"]], () => {
+                if (m.pick) { m.path = m.pick; m.type = typeOf(m.pick) }
+                redraw();
+            })) : null,
+            current || !m.pick || !choices.length ? field("Folder", h("div", { class: "row" },
+                textIn(m, "path", { placeholder: "/srv/data1", spellcheck: "false" }),
+                btn("Browse…", () => browseFolder(m.path || "/", p => { m.path = p; m.type = m.type || typeOf(p); redraw() }))),
+                helpText("Where the disk is mounted, or a folder that must be on it.")) : null,
+            field("Expected type", selectIn(m, "type", [["", "Any filesystem"], ...[...new Set([typeOf(m.path), m.type, "zfs", "ext4", "xfs", "btrfs", "nfs4", "cifs"].filter(Boolean))].map(t => [t, t])]),
+                helpText("With a type, a different filesystem mounted there (or the bare folder) isn't accepted."))),
+        onSave: async () => {
+            const path = (m.path || "").trim().replace(/\/+$/, "");
+            if (!path.startsWith("/") || path === "") throw new Error("Choose the folder where the disk is mounted.");
+            if (taken.has(path)) throw new Error(`${path} is already in the list.`);
+            const entry = { path, type: m.type };
+            await save(current ? list.map(x => x === current ? entry : x) : [...list, entry], current ? `Data mount ${path} saved` : `Data mount ${path} added`);
+        },
+    });
 }
 
 const mountedPaths = () => S.err.mounts ? [] : (S.mounts || []).filter(m => m.mounted).map(m => m.path);

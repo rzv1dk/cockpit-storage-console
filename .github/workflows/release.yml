@@ -45,22 +45,40 @@ jobs:
           python3 tests/runner.test.py
           python3 tests/logs.test.py
 
-      - name: Active Directory against a real Samba domain controller
+      - name: Active Directory against real Samba domain controllers
         run: |
           sudo DEBIAN_FRONTEND=noninteractive apt-get -qq update
           sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y samba-ad-dc python3-samba smbclient winbind >/dev/null
           sudo systemctl stop smbd nmbd winbind samba-ad-dc 2>/dev/null || true
           sudo mv /etc/samba/smb.conf /etc/samba/smb.conf.packaged
+          admin="Ci-$(openssl rand -hex 12)-Aa1!"
+          # Two controllers on this runner: this one on 127.0.0.1, a second on 127.0.0.2. The domain's DNS needs
+          # port 53, which the runner's own resolver holds; it's given back afterwards.
           sudo samba-tool domain provision --realm=LAB.EXAMPLE.TEST --domain=LAB --server-role=dc --host-name=dc1 \
-            --dns-backend=SAMBA_INTERNAL --adminpass="Ci-$(openssl rand -hex 12)-Aa1!" >/dev/null
-          # The domain's DNS needs port 53, which the runner's own resolver holds; it's given back afterwards.
+            --host-ip=127.0.0.1 --dns-backend=SAMBA_INTERNAL --use-rfc2307 --adminpass="$admin" \
+            --option="interfaces=127.0.0.1" --option="bind interfaces only=yes" >/dev/null
           sudo systemctl stop systemd-resolved
+          sudo cp /etc/resolv.conf /tmp/resolv.conf.runner
+          printf 'nameserver 127.0.0.1\nsearch lab.example.test\n' | sudo tee /etc/resolv.conf >/dev/null
           sudo systemctl unmask samba-ad-dc
           sudo systemctl start samba-ad-dc
           sleep 10
           status=0
           sudo STORAGE_CONSOLE_AD_TEST=1 /usr/bin/python3 tests/directory.test.py || status=$?
+          if [ "$status" = 0 ]; then
+            sudo ip addr add 127.0.0.2/8 dev lo
+            sudo mkdir -p /srv/dc2/run
+            sudo env PASSWD="$admin" samba-tool domain join lab.example.test DC -U Administrator --server=127.0.0.1 \
+              --dns-backend=SAMBA_INTERNAL --targetdir=/srv/dc2 --option="netbios name=DC2" --option="interfaces=127.0.0.2" \
+              --option="bind interfaces only=yes" --option="pid directory=/srv/dc2/run" >/dev/null
+            sudo sh -c 'samba -s /srv/dc2/etc/smb.conf -D'
+            sleep 15
+            sudo STORAGE_CONSOLE_AD_TEST=1 STORAGE_CONSOLE_AD_PEER_CONF=/srv/dc2/etc/smb.conf STORAGE_CONSOLE_AD_ADMIN_PASSWORD="$admin" \
+              /usr/bin/python3 tests/replication.test.py || status=$?
+          fi
+          sudo pkill -f 'samba -s /srv/dc2' || true
           sudo systemctl stop samba-ad-dc
+          sudo cp /tmp/resolv.conf.runner /etc/resolv.conf
           sudo systemctl start systemd-resolved
           exit $status
 

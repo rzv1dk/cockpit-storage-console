@@ -36,7 +36,7 @@ function needsDomain(head) {
 async function loadDomainPage() {
     if (S.admin !== true) return;
     S.busy.domain = true; render();
-    const [checks, dcs, backups] = await Promise.allSettled([NAS.directorySetup("checks"), NAS.directoryDc("controllers"), NAS.directoryDc("backups")]);
+    const [checks, dcs, backups] = await Promise.allSettled([NAS.directorySetup("checks"), NAS.directoryDc("sync-status"), NAS.directoryDc("backups")]);
     S.adChecks = checks.status === "fulfilled" ? checks.value.checks : null;
     S.adControllers = dcs.status === "fulfilled" ? dcs.value : null;
     S.adBackups = backups.status === "fulfilled" ? backups.value.backups : null;
@@ -110,24 +110,114 @@ function restoreModal(backup) {
     });
 }
 
+const ROLE_NAMES = { schema: "Schema master", naming: "Domain naming master", pdc: "PDC emulator", rid: "RID master",
+    infrastructure: "Infrastructure master", domaindns: "Domain DNS zones master", forestdns: "Forest DNS zones master" };
+
+function repair(action, fields, ok) {
+    return adRun(async () => {
+        const r = await NAS.repairReplication(action, fields);
+        if (r?.direct) toast("Pulled directly from the other controller, because this one couldn't find it through DNS. Re-register DNS records to fix that.");
+        if (r?.aliases?.length) toast(`Restored the replication DNS aliases of ${r.aliases.join(", ")}`);
+        if (r?.remaining) toast(`${r.remaining} database errors are left; they need a terminal (samba-tool dbcheck).`, true);
+    }, ok, loadDomainPage);
+}
+
+function typedModal(title, message, name, label, action) {
+    const m = { confirm: "" };
+    openModal({
+        title, size: "small", saveLabel: label, kind: "danger solid",
+        render: () => h("div", { class: "form" }, h("p", { class: "full" }, message),
+            field(`Type ${name}`, textIn(m, "confirm", { placeholder: name, spellcheck: "false" }))),
+        onSave: () => action(m.confirm),
+    });
+}
+
 function controllersPanel() {
     const info = S.adControllers;
+    const roles = info?.roles || {};
+    const rolesOf = n => Object.entries(roles).filter(([, owner]) => owner.toLowerCase() === n.toLowerCase()).map(([r]) => ROLE_NAMES[r] || r);
+    const peers = info?.peers || [];
+    const pdc = roles.pdc;
+    const linkRows = (links, direction) => links.map(n => h("tr", {},
+        h("td", {}, direction === "in" ? `From ${n.peer}` : `To ${n.peer}`), h("td", { class: "mono" }, n.partition),
+        h("td", {}, n.lastSuccess || (n.pending ? "Not yet" : "—")),
+        h("td", {}, n.failures ? [badge(`${n.failures} failures`, "bad"), h("div", { class: "sub" }, n.message), n.hint ? h("div", { class: "sub" }, n.hint) : null]
+            : n.pending ? badge("Waiting", "warn") : badge("OK", "ok"))));
+    const off = S.admin !== true;
     return h("div", { class: "panel" },
-        h("div", { class: "panel-title" }, icon("domain"), "Domain controllers", h("span", { class: "spacer" }),
-            info?.partitions ? btn("Replicate now", () => adRun(() => NAS.replicateNow(), "Replication done", loadDomainPage), { ic: "refresh", disabled: S.admin !== true }) : null),
+        h("div", { class: "panel-title" }, icon("domain"), "Domain controllers and replication"),
         errBanner("adControllers"),
         !info ? loading() : [
             h("table", { class: "grid" },
-                h("thead", {}, h("tr", {}, h("th", {}, "Controller"), h("th", {}, "DNS name"), h("th", {}, "Site"))),
-                h("tbody", {}, info.controllers.map(c => h("tr", {},
-                    h("td", {}, h("div", { class: "name" }, c.name, " ", c.self ? badge("this server", "info") : null)),
-                    h("td", { class: "mono" }, c.dns || "—"), h("td", {}, c.site))))),
+                h("thead", {}, h("tr", {}, h("th", {}, "Controller"), h("th", {}, "Address"), h("th", {}, "Clock"), h("th", {}, "Roles"), h("th", {}))),
+                h("tbody", {}, info.controllers.map(c => {
+                    const p = peers.find(x => x.name === c.name);
+                    return h("tr", {},
+                        h("td", {}, h("div", { class: "name" }, c.name, " ", c.self ? badge("this server", "info") : null), h("div", { class: "sub" }, `${c.dns || "—"} · ${c.site}`)),
+                        h("td", {}, c.self ? "—" : p?.resolves ? h("span", { class: "mono" }, p.address) : badge("Doesn't resolve", "bad")),
+                        h("td", {}, c.self || p?.offset === null || p?.offset === undefined ? "—"
+                            : Math.abs(p.offset) > 240 ? badge(`${p.offset > 0 ? "+" : ""}${p.offset} s`, "bad") : badge(`${p.offset > 0 ? "+" : ""}${p.offset} s`, "ok")),
+                        h("td", {}, h("div", { class: "tags" }, rolesOf(c.name).map(r => badge(r)))),
+                        h("td", { class: "act" }, c.self ? null : [
+                            !p?.resolves ? btn("Add its address…", () => peerAddressModal(c)) : null,
+                            btn("Replicate now", () => repair("replicate", { peer: c.name }, `Replicated from ${c.name}`), { disabled: off }),
+                            btn("Push changes", () => repair("push", { peer: c.name }, `Pushed changes to ${c.name}`), { disabled: off }),
+                            btn("Full resync", () => confirmModal(`Full resync from ${c.name}`, `Copy every object again from ${c.name}, not only recent changes? This clears conflicts that stop replication, and can take a while on a big domain.`,
+                                "Resync", () => repair("replicate", { peer: c.name, full: true }, `Full resync from ${c.name} done`)), { disabled: off }),
+                        ]));
+                }))),
             info.neighbors?.length ? h("table", { class: "grid" },
-                h("thead", {}, h("tr", {}, h("th", {}, "Replicates from"), h("th", {}, "Partition"), h("th", {}, "Last success"), h("th", {}, "Result"))),
-                h("tbody", {}, info.neighbors.map(n => h("tr", {},
-                    h("td", {}, n.peer), h("td", { class: "mono" }, n.partition), h("td", {}, n.lastSuccess === "NTTIME(0)" ? "Not yet" : n.lastSuccess),
-                    h("td", {}, n.failures ? [badge(`${n.failures} failures`, "bad"), h("div", { class: "sub" }, n.message)] : badge("OK", "ok"))))))
-                : h("div", { class: "panel-body help" }, "This is the domain's only controller. Add another (Settings → Active Directory on a second server, Join as a domain controller) so the domain survives losing this one.")]);
+                h("thead", {}, h("tr", {}, h("th", {}, "Replication"), h("th", {}, "Partition"), h("th", {}, "Last success"), h("th", {}, "Result"))),
+                h("tbody", {}, linkRows(info.neighbors, "in"), linkRows(info.outbound || [], "out")))
+                : h("div", { class: "panel-body help" }, "This is the domain's only controller. Add another (Settings → Active Directory on a second server, Join as a domain controller) so the domain survives losing this one."),
+            info.missingAliases?.length ? h("div", { class: "banner warn" }, icon("warn"), h("div", { class: "txt" },
+                `The replication DNS alias of ${info.missingAliases.join(", ")} is missing, so the controllers can't find each other to replicate. Use Re-register DNS records.`)) : null,
+            info.sysvol?.missing?.length ? h("div", { class: "banner warn" }, icon("warn"), h("div", { class: "txt" },
+                `${info.sysvol.missing.length} group policies are in the directory but not in this controller's SYSVOL. Samba doesn't copy SYSVOL between controllers: use Copy SYSVOL.`)) : null,
+            h("div", { class: "panel-body" },
+                h("p", { class: "help" }, "Fix replication problems, roughly in this order: names and clocks first, then the links, then the data."),
+                h("div", { class: "row" },
+                    btn("Re-register DNS records", () => repair("dns-register", {}, "DNS records re-registered"), { disabled: off }),
+                    btn("Recalculate replication links", () => repair("kcc", {}, "Replication links recalculated"), { disabled: off }),
+                    btn("Fix database errors", () => confirmModal("Fix database errors", "Check the whole directory and fix the errors Samba can fix by itself?", "Fix",
+                        () => repair("dbcheck-fix", {}, "Database checked and fixed")), { disabled: off }),
+                    peers.length && pdc && pdc !== info.self ? btn(`Copy SYSVOL from ${pdc}`, () => sysvolModal(pdc), { disabled: off }) : null),
+                peers.length ? h("div", { class: "row mt" },
+                    Object.values(roles).some(owner => owner !== info.self) ? btn("Take over roles…", () => adminModal("Take over the domain's roles",
+                        "Move every role (PDC emulator, RID master and the rest) to this controller, from the controllers that hold them now. They must be running.",
+                        "Take over", fields => NAS.repairReplication("fsmo-transfer", fields), "Roles moved to this controller"), { disabled: off }) : null,
+                    [...new Set(Object.values(roles))].filter(owner => owner !== info.self).map(owner => btn(`Seize roles from ${owner}…`, () => typedModal(`Seize roles from ${owner}`,
+                        `Only when ${owner} is gone for good: this controller takes its roles without asking it. Never start ${owner} again afterwards.`, owner, "Seize",
+                        confirm => repair("fsmo-seize", { holder: owner, confirm }, `Seized the roles of ${owner}`)), { kind: "danger", disabled: off })),
+                    peers.filter(p => !Object.values(roles).includes(p.name)).map(p => btn(`Remove ${p.name}…`, () => typedModal(`Remove dead controller ${p.name}`,
+                        `Only for a controller that's gone for good and won't come back: its records are removed from the domain. To retire a working controller, demote it on its own Domain page instead.`,
+                        p.name, "Remove", confirm => repair("remove-dead", { peer: p.name, confirm }, `Removed ${p.name} from the domain`)), { kind: "danger", disabled: off }))) : null)]);
+}
+
+function peerAddressModal(c) {
+    const m = { address: "" };
+    openModal({
+        title: `Address of ${c.name}`, size: "small", saveLabel: "Add",
+        render: () => h("div", { class: "form" }, h("p", { class: "full help" }, `${c.dns} has no address in this controller's DNS, so it can't be reached. Add it here; ${c.name} re-registers its own records once replication works.`),
+            field("IPv4 address", textIn(m, "address", { placeholder: "192.168.1.11", spellcheck: "false" }))),
+        onSave: async () => {
+            const [label, ...zone] = (c.dns || c.name).toLowerCase().split(".");
+            await NAS.changeDnsRecord("add-record", { zone: zone.join(".") || S.directory.realm.toLowerCase(), name: label, type: "A", data: m.address.trim() });
+            toast(`Added ${c.dns} → ${m.address.trim()}`);
+            await loadDomainPage();
+        },
+    });
+}
+
+function sysvolModal(source) {
+    const m = { force: false };
+    openModal({
+        title: `Copy SYSVOL from ${source}`, saveLabel: "Copy", kind: "danger solid",
+        render: () => h("div", { class: "form" },
+            h("p", { class: "full" }, `Replace this controller's group policy files with ${source}'s. ${source} holds the PDC emulator role, where policies are edited. This controller's copy is kept beside it, renamed.`),
+            checkIn(m, "force", `Copy even if ${source} is missing some policies`)),
+        onSave: async () => { await NAS.repairReplication("sysvol-sync", { peer: source, force: m.force }); toast(`SYSVOL copied from ${source}`); await loadDomainPage() },
+    });
 }
 
 function checksPanel() {

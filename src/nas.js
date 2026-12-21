@@ -42,7 +42,7 @@ const NAS = (() => {
     /* The root helper (cockpit-storage-console-runner): settings files, change records and a few checks.
        It ships beside this file and is installed as root when missing or out of date. */
     const RUNNER = "/usr/local/sbin/cockpit-storage-console-runner";
-    const RUNNER_VERSION = 9;
+    const RUNNER_VERSION = 10;
     const helper = async (args, opts = {}) => JSON.parse(await run([RUNNER, ...args], opts));
     let helperReady = null;
     function ensureHelper() {
@@ -190,6 +190,7 @@ const NAS = (() => {
     const restoreDomain = fields => directoryDc("restore", fields);
     const replicateNow = () => directoryDc("replicate");
     const fixSysvol = () => directoryDc("fix-sysvol");
+    const repairReplication = (action, fields = {}) => directoryDc(action, fields);
     const demoteController = fields => directoryDc("demote", fields);
     const removeDomain = fields => directoryDc("remove-domain", fields);
     const joinDomainController = fields => directorySetup("join-dc", { ...fields, confirm: true });
@@ -1461,6 +1462,20 @@ const NAS = (() => {
 
     const configuredDataMounts = async () => parseDataMounts(await readFile(DATA_MOUNTS_FILE));
 
+    /* Mounted filesystems that could hold data: real ones, not the system's own or pseudo filesystems. */
+    const PSEUDO_FS = /^(proc|sysfs|tmpfs|devtmpfs|devpts|cgroup2?|mqueue|securityfs|debugfs|tracefs|pstore|bpf|autofs|hugetlbfs|configfs|ramfs|nsfs|binfmt_misc|squashfs|fusectl|efivarfs|rpc_pipefs|nfsd|overlay|fuse\.lxcfs|fuse\.portal|fuse\.gvfsd-fuse)$/;
+    const SYSTEM_MOUNTS = /^\/(boot(\/.*)?|proc(\/.*)?|sys(\/.*)?|dev(\/.*)?|run(\/.*)?|snap\/.*|var\/lib\/(docker|containers|snapd)\/.*|etc\/.*)$/;
+    const unescapeMount = text => text.replace(/\\x([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+    async function listMountPoints() {
+        const out = await tryRun(["findmnt", "-rn", "-b", "-o", "TARGET,FSTYPE,SOURCE,SIZE,AVAIL"], { admin: false });
+        return out.split("\n").filter(Boolean).map(line => {
+            const [target, type, source, size, avail] = line.split(" ").map(unescapeMount);
+            return { path: target, type, source, size: Number(size) || 0, avail: Number(avail) || 0 };
+        }).filter(m => m.path !== "/" && !PSEUDO_FS.test(m.type) && !SYSTEM_MOUNTS.test(m.path))
+            .filter((m, i, all) => all.findIndex(x => x.path === m.path) === i)
+            .sort((a, b) => a.path.localeCompare(b.path));
+    }
+
     /* Home folders may be created under the system's own home base (from useradd's
        defaults) and under the configured data mounts. No folder is built in. */
     async function homeBases() {
@@ -1488,15 +1503,30 @@ const NAS = (() => {
         }
     }
 
+    /* The configured mounts with what's there now. A path given through a link is checked where the link points.
+       A line that can't be read is shown as such, so the list can still be fixed from the page. */
     async function loadDataMounts() {
-        return Promise.all([...await configuredDataMounts()].map(async ([path, type]) => {
-            const actual = await mountType(path);
-            return { path, type, actual, mounted: !!actual && (!type || actual === type) };
+        const text = await readFile(DATA_MOUNTS_FILE) || "";
+        const entries = [];
+        for (const line of text.split("\n")) {
+            if (!line.trim() || line.trimStart().startsWith("#")) continue;
+            try { entries.push(...parseDataMounts(line)) } catch (_) { entries.push([line.trim(), "", true]) }
+        }
+        const mounts = await listMountPoints();
+        return Promise.all(entries.map(async ([path, type, invalid]) => {
+            if (invalid) return { path, type: "", actual: "", mounted: false, invalid: true };
+            const real = (await tryRun(["realpath", "-e", "--", path], { admin: false })).trim() || path;
+            const actual = await mountType(real);
+            const info = mounts.find(m => m.path === real) || {};
+            return { path, type, actual, real: real !== path ? real : "", mounted: !!actual && (!type || actual === type),
+                missing: !(await run(["test", "-d", path], { admin: false }).then(() => true, () => false)),
+                source: info.source || "", size: info.size || 0, avail: info.avail || 0 };
         }));
     }
 
-    async function saveDataMounts(text) {
-        const mounts = parseDataMounts(text);
+    async function saveDataMounts(list) {
+        // A list of { path, type }, or the text of the settings file as before.
+        const mounts = parseDataMounts(Array.isArray(list) ? list.map(m => m.type ? `${m.path} | ${m.type}` : m.path).join("\n") : list);
         const content = [...mounts].map(([path, type]) => type ? `${path} | ${type}` : path).join("\n");
         await ensureHelper();
         await run([RUNNER, "write-setting", "data-mounts"], { input: `# Storage Console expected data mounts\n${content}\n` });
@@ -1751,7 +1781,12 @@ const NAS = (() => {
         changePolicy: (action, a) => `${{ create: "created", rename: "renamed", delete: "deleted", link: "linked", unlink: "unlinked", "add-drive": "added a drive map to", "remove-drive": "removed a drive map from", backup: "backed up" }[action] || action} group policy ${a?.name || a?.guid || ""}`,
         backupDomain: () => "backed up the Active Directory domain", deleteDomainBackup: a => `deleted domain backup ${who(a)}`,
         restoreDomain: a => `restored the Active Directory domain from ${a?.name || "a backup"}`, replicateNow: () => "replicated the domain now",
-        fixSysvol: () => "reset SYSVOL permissions", demoteController: () => "demoted this domain controller",
+        fixSysvol: () => "reset SYSVOL permissions",
+        repairReplication: (action, a) => ({ replicate: `replicated now${a?.full ? " (full resync)" : ""} from ${a?.peer || "every controller"}`,
+            push: `pushed changes to ${a?.peer || "every controller"}`, kcc: "recalculated the replication links", "dns-register": "re-registered this controller's DNS records",
+            "dbcheck-fix": "fixed directory database errors", "sysvol-sync": `copied SYSVOL from ${a?.peer || "the PDC emulator"}`,
+            "fsmo-transfer": "took over the domain's roles", "fsmo-seize": `seized the roles held by ${a?.holder || ""}`,
+            "remove-dead": `removed dead domain controller ${a?.peer || ""}` }[action] || action), demoteController: () => "demoted this domain controller",
         removeDomain: () => "removed the Active Directory domain", joinDomainController: a => `joined ${a?.realm || "a domain"} as a domain controller`,
         joinDomainMember: a => `joined ${a?.realm || "a domain"} as a member`, leaveDomain: () => "left the domain",
     };
@@ -1774,7 +1809,7 @@ const NAS = (() => {
         deleteDirectoryGroup, importDirectoryUsers, installDirectory, uninstallDirectory, provisionDirectory,
         unlockDirectoryUser, makeDirectoryHome, createOu, updateOu, deleteOu, moveDirectoryObject, updateDirectoryGroup, createComputer,
         changeComputer, savePasswordPolicy, assignUnixIds, saveDirectorySettings, changeDnsRecord, changeDnsZone, changePolicy, backupDomain,
-        deleteDomainBackup, restoreDomain, replicateNow, fixSysvol, demoteController, removeDomain, joinDomainController, joinDomainMember, leaveDomain };
+        deleteDomainBackup, restoreDomain, replicateNow, fixSysvol, repairReplication, demoteController, removeDomain, joinDomainController, joinDomainMember, leaveDomain };
     const R = Object.fromEntries(Object.entries(RECORDED).map(([name, fn]) => [name, recorded(name, fn)]));
 
     return {
@@ -1789,7 +1824,7 @@ const NAS = (() => {
         listDirs, loadHostHealth, healthFeedPath, saveHealthFeed, homeBases, loadChassis, folderPermissions, loadDataMounts, saveDataMounts,
         loadDependencies, installDependency, latestGithubRelease, compareRelease, updateScheduleStatus, saveUpdateSchedule,
         exportUsers, exportShares, validateUserImport, previewUserImport, importUsers,
-        ensureHelper, recordChange, changes, change, about, directoryDns, directoryGpo, directoryDc,
+        ensureHelper, recordChange, changes, change, about, directoryDns, directoryGpo, directoryDc, listMountPoints,
         ...R,
     };
 })();

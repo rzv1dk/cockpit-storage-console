@@ -2,7 +2,7 @@
 # cockpit-storage-console-runner: Storage Console's root helper. Keeps its settings files and change
 # records, and answers the few checks the page used to make with a shell. Installed by the page (and
 # by the installers) as /usr/local/sbin/cockpit-storage-console-runner; changes here are overwritten.
-# version: 9
+# version: 10
 """Commands (JSON on standard output, errors on standard error with exit status 1):
   version | about | migrate
   record                 a change record, as JSON on standard input: {"action", "details", "status", "error"}
@@ -28,8 +28,10 @@
   directory-dns                the domain's DNS (zones, records, create-zone, delete-zone, add-record, update-record,
                                delete-record)
   directory-gpo                Group Policy (list, create, rename, delete, link, unlink, add-drive, remove-drive, backup)
-  directory-dc                 controllers and their care (controllers, replicate, backup, backups, delete-backup,
-                               restore, fix-sysvol, demote, remove-domain, settings, get-settings)
+  directory-dc                 controllers and their care (controllers, backup, backups, delete-backup, restore,
+                               fix-sysvol, demote, remove-domain, settings, get-settings) and replication repair
+                               (sync-status, replicate, push, kcc, dns-register, dbcheck-fix, sysvol-sync, fsmo-transfer,
+                               fsmo-seize, remove-dead)
   directory-check              run by cockpit-storage-console-ad-check.timer: alerts through cockpit-notify
   directory-backup             run by cockpit-storage-console-ad-backup.timer: an offline backup of the domain
   users-csv                    parse a user CSV (username, groups, uid, full_name, home) from standard input
@@ -55,7 +57,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = 9
+VERSION = 10
 RUNNER = "/usr/local/sbin/cockpit-storage-console-runner"
 PREFIX = "" if os.path.realpath(sys.argv[0]) == RUNNER else os.environ.get("COCKPIT_STORAGE_CONSOLE_TEST_ROOT", "")
 P = lambda path: Path(PREFIX + path)  # noqa: E731
@@ -829,20 +831,29 @@ def directory_health():
     return status
 
 
+def replication_links(items):
+    out = []
+    for item in items:
+        if item.get("is deleted"):
+            continue
+        peer = item.get("DSA", "").split("\\")[-1] or re.sub(r"^CN=NTDS Settings,CN=([^,]+),.*$", r"\1", item.get("NTDS DN", ""))
+        never = item.get("last success") == "NTTIME(0)"
+        out.append({"partition": item.get("NC dn", ""), "peer": peer, "lastSuccess": "" if never else item.get("last success", ""),
+                    "lastAttempt": "" if item.get("last attempt time") == "NTTIME(0)" else item.get("last attempt time", ""),
+                    "message": item.get("last attempt message", ""), "failures": item.get("consecutive failures", 0),
+                    "pending": never and item.get("last attempt message") != "was successful"})
+    return out
+
+
 def replication_status():
     report = ad_command(["samba-tool", "drs", "showrepl", "127.0.0.1", "--json", "-P"], check=False)
     if report.returncode:
-        return {"replicationError": True}
+        return {"replicationError": True, "neighbors": [], "outbound": []}
     data = json.loads(report.stdout)
-    neighbors = [item for item in data.get("repsFrom", []) if not item.get("is deleted")]
-    return {"partitions": len(neighbors), "peers": len({item["DSA objectGUID"] for item in neighbors}),
-            "failures": sum(item["consecutive failures"] > 0 for item in neighbors),
-            "pending": sum(item["last success"] == "NTTIME(0)" for item in neighbors),
-            "neighbors": [{"partition": item.get("NC dn", ""), "peer": item.get("DSA", item.get("NTDS DN", "")).split(",")[1].removeprefix("CN=")
-                           if "," in item.get("DSA", item.get("NTDS DN", "")) else "",
-                           "lastSuccess": item.get("last success", ""), "lastAttempt": item.get("last attempt time", ""),
-                           "message": item.get("last attempt message", ""), "failures": item.get("consecutive failures", 0)}
-                          for item in neighbors]}
+    inbound, outbound = replication_links(data.get("repsFrom", [])), replication_links(data.get("repsTo", []))
+    return {"partitions": len(inbound), "peers": len({link["peer"] for link in inbound}),
+            "failures": sum(link["failures"] > 0 for link in inbound), "pending": sum(link["pending"] for link in inbound),
+            "neighbors": inbound, "outbound": outbound}
 
 
 def directory_checks():
@@ -1546,8 +1557,14 @@ def make_domain_home(db, username, settings):
     base = settings["homeBase"]
     if not base:
         fail("Choose where domain home folders go first (Domain page, Home folders).")
+    import ldb
     uid = gid = None
-    found = ad_command(["wbinfo", "--name-to-sid", f"{testparm('workgroup')}\\{username}"], check=False).stdout.split()
+    row = db.search(base=db.domain_dn(), scope=ldb.SCOPE_SUBTREE, expression=f"(sAMAccountName={ldb.binary_encode(username)})",
+                    attrs=["uidNumber", "gidNumber"])
+    if row and "uidNumber" in row[0]:
+        # The account's own Unix IDs (RFC 2307), the same on every server that reads them.
+        uid, gid = first(row[0], "uidNumber"), first(row[0], "gidNumber")
+    found = [] if uid else ad_command(["wbinfo", "--name-to-sid", f"{testparm('workgroup')}\\{username}"], check=False).stdout.split()
     if found:
         uid = ad_command(["wbinfo", "--sid-to-uid", found[0]], check=False).stdout.strip()
         groups = ad_command(["wbinfo", "--user-info", f"{testparm('workgroup')}\\{username}"], check=False).stdout.split(":")
@@ -1571,7 +1588,6 @@ def make_domain_home(db, username, settings):
     finally:
         os.close(pfd)
     if settings["homeShare"]:
-        import ldb
         host = socket.gethostname().split(".")[0]
         rows = db.search(base=db.domain_dn(), scope=ldb.SCOPE_SUBTREE, expression=f"(sAMAccountName={ldb.binary_encode(username)})", attrs=["homeDirectory"])
         set_attributes(db, rows[0].dn, {"homeDirectory": f"\\\\{host}\\{settings['homeShare']}\\{username}",
@@ -1863,12 +1879,14 @@ def controllers(db):
     config = str(db.get_config_basedn())
     servers = db.search(base=f"CN=Sites,{config}", scope=ldb.SCOPE_SUBTREE, expression="(objectClass=server)",
                         attrs=["dNSHostName", "name", "serverReference"])
+    settings = {str(row.dn.parent()).casefold(): str(uuid.UUID(bytes_le=bytes(row["objectGUID"][0])))
+                for row in db.search(base=f"CN=Sites,{config}", scope=ldb.SCOPE_SUBTREE, expression="(objectClass=nTDSDSA)", attrs=["objectGUID"])}
     me = socket.gethostname().split(".")[0].casefold()
     out = []
     for server in servers:
         site = str(server.dn).split(",")[2].removeprefix("CN=")
         out.append({"name": first(server, "name"), "dns": first(server, "dNSHostName"), "site": site,
-                    "self": first(server, "name").casefold() == me})
+                    "self": first(server, "name").casefold() == me, "guid": settings.get(str(server.dn).casefold(), "")})
     return sorted(out, key=lambda c: (not c["self"], c["name"].casefold()))
 
 
@@ -1892,14 +1910,9 @@ def directory_dc(request):
     db = samdb()
     if action == "controllers":
         return {"controllers": controllers(db), **replication_status()}
-    if action == "replicate":
-        me = socket.gethostname().split(".")[0]
-        done = 0
-        for neighbor in replication_status().get("neighbors", []):
-            if neighbor["peer"]:
-                ad_command(["samba-tool", "drs", "replicate", me, neighbor["peer"], neighbor["partition"], "-P"], timeout=300)
-                done += 1
-        return {"ok": True, "replicated": done}
+    if action in ("sync-status", "replicate", "push", "kcc", "dns-register", "dbcheck-fix", "sysvol-sync", "fsmo-transfer",
+                  "fsmo-seize", "remove-dead"):
+        return directory_sync(db, action, request)
     if action == "backup":
         return {"ok": True, "backup": backup_domain()}
     if action == "fix-sysvol":
@@ -1953,6 +1966,215 @@ def directory_dc(request):
         result = retire_controller()
         return {**result, "backup": kept}
     fail("Unknown domain controller action.")
+
+
+FSMO_ROLES = {"SchemaMasterRole": "schema", "InfrastructureMasterRole": "infrastructure", "RidAllocationMasterRole": "rid",
+              "PdcEmulationMasterRole": "pdc", "DomainNamingMasterRole": "naming", "DomainDnsZonesMasterRole": "domaindns",
+              "ForestDnsZonesMasterRole": "forestdns"}
+SYNC_HINTS = [
+    (r"WERR_DS_DRA_ACCESS_DENIED|ACCESS_DENIED", "The controllers don't trust each other's machine accounts. Check both clocks, then rejoin the failing controller if it persists."),
+    (r"clock skew|KRB5KRB_AP_ERR_SKEW|time", "The controllers' clocks differ by more than 5 minutes. Fix time synchronisation on both."),
+    (r"NT_STATUS_CONNECTION_REFUSED|NT_STATUS_IO_TIMEOUT|NT_STATUS_HOST_UNREACHABLE|CONNECTION_RESET|NT_STATUS_NETWORK_UNREACHABLE",
+     "This controller can't reach the other one. Check that it's running and that ports 135, 389, 445 and 49152 and up are open between them."),
+    (r"resolve|NT_STATUS_OBJECT_NAME_NOT_FOUND|WERR_DNS|BADFILE|FILE_NOT_FOUND|name not found|name is not found",
+     "This controller can't find the other one in DNS. Use Re-register DNS records (it also restores the controllers' replication aliases), add the other controller's address if it doesn't resolve, then Replicate now."),
+    (r"WERR_DS_DRA_NO_REPLICA|WERR_DS_DRA_SOURCE_DISABLED", "The replication link is gone or disabled. Use Recalculate replication links."),
+    (r"WERR_DS_DRA_SCHEMA_MISMATCH|SCHEMA", "The schema differs between controllers. Use Full resync from the schema master."),
+    (r"WERR_BAD_NET_RESP|WERR_GEN_FAILURE|replPropertyMetaData|CNF:",
+     "Conflicting copies of an object (often a DNS record both controllers made) stop this partition. Use Full resync from that controller."),
+]
+
+
+def sync_hint(message):
+    return next((hint for pattern, hint in SYNC_HINTS if re.search(pattern, message or "", re.I)), "")
+
+
+def fsmo_roles():
+    text = ad_command(["samba-tool", "fsmo", "show"], check=False).stdout
+    roles = {}
+    for line in text.splitlines():
+        found = re.match(r"(\w+) owner: CN=NTDS Settings,CN=([^,]+),", line)
+        if found and found[1] in FSMO_ROLES:
+            roles[FSMO_ROLES[found[1]]] = found[2]
+    return roles
+
+
+def peer_address(name, known):
+    """A controller of this domain, by name, and the address to reach it."""
+    match = next((c for c in known if c["name"].casefold() == str(name).casefold() and not c["self"]), None)
+    if not match:
+        fail("Choose another domain controller.")
+    address = None
+    try:
+        address = socket.gethostbyname(match["dns"] or match["name"])
+    except OSError:
+        found = ad_command(["samba-tool", "dns", "query", "127.0.0.1", testparm("realm").lower(), match["name"].lower(), "A", "-P"], check=False).stdout
+        ip = re.search(r"A: (\d+\.\d+\.\d+\.\d+)", found)
+        address = ip[1] if ip else None
+    return match, address
+
+
+def missing_aliases(known):
+    """Controllers whose replication alias (<NTDS GUID>._msdcs.<realm> pointing at the controller) is missing: other
+    controllers can't find them to replicate (WERR_FILE_NOT_FOUND / WERR_BADFILE)."""
+    zone = f"_msdcs.{testparm('realm').lower()}"
+    return [c for c in known if c["guid"] and c["dns"] and
+            ad_command(["samba-tool", "dns", "query", "127.0.0.1", zone, c["guid"], "CNAME", "-P"], check=False).returncode]
+
+
+def clock_offset(address):
+    """Seconds the other controller's clock is ahead of this one's (both read in the same time zone)."""
+    text = ad_command(["net", "time", "-S", address], check=False, timeout=15).stdout.strip()
+    here = ad_command(["date", "+%a %b %d %H:%M:%S %Y"], check=False).stdout.strip()
+    try:
+        remote = datetime.datetime.strptime(text, "%a %b %d %H:%M:%S %Y")
+        local = datetime.datetime.strptime(here, "%a %b %d %H:%M:%S %Y")
+    except ValueError:
+        return None
+    return int((remote - local).total_seconds())
+
+
+def directory_sync(db, action, request):
+    """See and repair replication between this controller and the others."""
+    known = controllers(db)
+    me = next((c["name"] for c in known if c["self"]), socket.gethostname().split(".")[0])
+    status = replication_status()
+    if action == "sync-status":
+        peers = []
+        for c in [c for c in known if not c["self"]]:
+            try:
+                _, address = peer_address(c["name"], known)
+            except ValueError:
+                address = None
+            peers.append({**c, "address": address or "", "offset": clock_offset(address) if address else None,
+                          "resolves": bool(address)})
+        for link in status["neighbors"] + status["outbound"]:
+            link["hint"] = sync_hint(link["message"]) if link["failures"] else ""
+        policies = sorted(p.name.upper() for p in sysvol_policies().iterdir() if GUID.fullmatch(p.name)) if sysvol_policies().is_dir() else []
+        import ldb
+        listed = sorted(first(row, "name").upper() for row in db.search(base=f"CN=Policies,CN=System,{db.domain_dn()}", scope=ldb.SCOPE_ONELEVEL,
+                                                                          expression="(objectClass=groupPolicyContainer)", attrs=["name"]))
+        return {**status, "controllers": known, "peers": peers, "roles": fsmo_roles(), "self": me,
+                "missingAliases": [c["name"] for c in missing_aliases(known)],
+                "sysvol": {"missing": sorted(set(listed) - set(policies)), "extra": sorted(set(policies) - set(listed))}}
+    if action in ("replicate", "push"):
+        peer = request.get("peer")
+        full = request.get("full") is True
+        links = [link for link in status["neighbors"] if link["peer"] and (not peer or link["peer"].casefold() == str(peer).casefold())]
+        if peer and not links and any(c["name"].casefold() == str(peer).casefold() and not c["self"] for c in known):
+            # A new controller gets links when Samba next recalculates them (every 15 minutes): do that now.
+            ad_command(["samba-tool", "drs", "kcc", "127.0.0.1", "-P"], check=False, timeout=300)
+            status = replication_status()
+            links = [link for link in status["neighbors"] if link["peer"].casefold() == str(peer).casefold()]
+        if peer and not links:
+            fail("This controller doesn't replicate with that one. Use Recalculate replication links on both controllers.")
+        done, direct = [], False
+        # DNS and configuration first, so the partner's records arrive before the rest needs them.
+        order = sorted(links, key=lambda link: (0 if "DnsZones" in link["partition"] else 1 if link["partition"].startswith("CN=") else 2))
+        for link in order:
+            source, target = (link["peer"], me) if action == "replicate" else (me, link["peer"])
+            argv = ["samba-tool", "drs", "replicate", target, source, link["partition"], "-P", *(["--full-sync"] if full else [])]
+            result = ad_command(argv, check=False, timeout=900)
+            if result.returncode and action == "replicate":
+                # The server couldn't find its partner (often a missing DNS alias): pull directly from here instead,
+                # by name and then by address, a few times, since a partner can briefly refuse right after a change.
+                address = peer_address(link["peer"], known)[1]
+                for attempt in range(4):
+                    via = [*argv[:4], address if attempt % 2 and address else source, *argv[5:]]
+                    result = ad_command([*via, "--local"], check=False, timeout=900)
+                    if result.returncode == 0 or "Invalid username or password" not in result.stderr + result.stdout:
+                        break
+                    time.sleep(2)
+                direct = direct or result.returncode == 0
+            if result.returncode:
+                message = (result.stderr.strip() or result.stdout.strip())[-600:]
+                fail(f"{link['partition']} from {source}: {message}" + (f" {sync_hint(message)}" if sync_hint(message) else ""))
+            done.append(f"{link['partition']} from {source} to {target}")
+        return {"ok": True, "replicated": len(done), "done": done, "direct": direct}
+    if action == "kcc":
+        ad_command(["samba-tool", "drs", "kcc", "127.0.0.1", "-P"], timeout=300)
+        return {"ok": True}
+    if action == "dns-register":
+        # samba_dnsupdate's default needs nsupdate (bind9-dnsutils), often missing in containers; samba-tool's RPC doesn't.
+        ips = [ip for ip in testparm("interfaces").split() if re.fullmatch(r"[0-9.]+|[0-9a-fA-F:]+", ip)]
+        lan = [ip for ip in ips if not ip.startswith("127.") and ip != "::1"] or ips
+        result = ad_command(["samba_dnsupdate", "--all-names", "--use-samba-tool", *[f"--current-ip={ip}" for ip in lan]],
+                            check=False, timeout=600)
+        added = []
+        zone = f"_msdcs.{testparm('realm').lower()}"
+        for c in missing_aliases(known):
+            ad_command(["samba-tool", "dns", "add", "127.0.0.1", zone, c["guid"], "CNAME", c["dns"], "-P"])
+            added.append(c["name"])
+        # A record that's already there is reported as a failure; only other errors are.
+        errors = [line for line in (result.stdout + result.stderr).splitlines()
+                  if re.search(r"ERROR|Failed (?!update of)", line) and "ALREADY_EXISTS" not in line]
+        if errors:
+            fail("\n".join(errors)[-1500:])
+        return {"ok": True, "aliases": added}
+    if action == "dbcheck-fix":
+        result = ad_command(["samba-tool", "dbcheck", "--cross-ncs", "--fix", "--yes"], check=False, timeout=1800)
+        found = re.search(r"Checked \d+ objects \((\d+) errors\)", result.stdout + result.stderr)
+        after = ad_command(["samba-tool", "dbcheck", "--cross-ncs"], check=False, timeout=1800)
+        left = re.search(r"Checked \d+ objects \((\d+) errors\)", after.stdout + after.stderr)
+        return {"ok": True, "found": int(found[1]) if found else None, "remaining": int(left[1]) if left else None}
+    if action == "sysvol-sync":
+        # Samba doesn't replicate SYSVOL: copy the policies from another controller (normally the PDC emulator, where
+        # policies are edited), keeping this controller's copy beside it.
+        source = request.get("peer") or fsmo_roles().get("pdc")
+        if not source or source.casefold() == me.casefold():
+            fail("This controller holds the PDC emulator role, so its SYSVOL is the one others copy. Run this on the other controllers.")
+        peer, address = peer_address(source, known)
+        if not address:
+            fail(f"{peer['name']}'s address doesn't resolve. Re-register DNS records first.")
+        realm = testparm("realm").lower()
+        work = Path(tempfile.mkdtemp(prefix="storage-console-sysvol-", dir="/var/lib"))
+        try:
+            ad_command(["smbclient", f"//{peer['dns'] or peer['name']}/sysvol", "-P", "-I", address, "-D", f"{realm}/Policies",
+                        "-c", f"prompt OFF; recurse ON; lcd {work}; mget *"], timeout=900)
+            fetched = {p.name.upper() for p in work.iterdir() if GUID.fullmatch(p.name)}
+            import ldb
+            listed = {first(row, "name").upper() for row in db.search(base=f"CN=Policies,CN=System,{db.domain_dn()}", scope=ldb.SCOPE_ONELEVEL,
+                                                                       expression="(objectClass=groupPolicyContainer)", attrs=["name"])}
+            missing = listed - fetched
+            if missing and request.get("force") is not True:
+                fail(f"{peer['name']} is missing {len(missing)} of the domain's policies, so copying from it would lose them. "
+                     "Copy from another controller, or choose Copy anyway.")
+            target = sysvol_policies()
+            kept = target.with_name(f"Policies.storage-console-{datetime.datetime.now():%Y%m%d-%H%M%S}")
+            shutil.copytree(target, kept)
+            for item in target.iterdir():
+                shutil.rmtree(item) if item.is_dir() else item.unlink()
+            for item in work.iterdir():
+                shutil.move(str(item), target / item.name)
+            ad_command(["samba-tool", "ntacl", "sysvolreset"], timeout=600)
+            return {"ok": True, "copied": len(fetched), "kept": str(kept), "from": peer["name"]}
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+    if action == "fsmo-transfer":
+        user, password = ad_admin(request)
+        ad_with_password(["samba-tool", "fsmo", "transfer", "--role=all", "-U", user], password, timeout=300)
+        return {"ok": True, "roles": fsmo_roles()}
+    if action == "fsmo-seize":
+        holder = request.get("holder")
+        roles = fsmo_roles()
+        if request.get("confirm") != holder or not holder or holder.casefold() == me.casefold() or holder not in roles.values():
+            fail("Type the name of the controller that holds the roles to confirm.")
+        for role, owner in roles.items():
+            if owner.casefold() == holder.casefold():
+                ad_command(["samba-tool", "fsmo", "seize", f"--role={role}", "--force"], text="y\n", timeout=300)
+        return {"ok": True, "roles": fsmo_roles()}
+    if action == "remove-dead":
+        name = request.get("peer")
+        peer = next((c for c in known if c["name"].casefold() == str(name).casefold() and not c["self"]), None)
+        if not peer or request.get("confirm") != peer["name"]:
+            fail("Type the dead controller's name to confirm.")
+        if peer["name"] in fsmo_roles().values():
+            fail(f"{peer['name']} still holds roles. Take them over here first (Seize roles).")
+        ad_command(["samba-tool", "domain", "demote", f"--remove-other-dead-server={peer['name']}"], timeout=900)
+        # Removal leaves links to the deleted controller (msDS-NC-Replica-Locations and the like); dbcheck clears them.
+        ad_command(["samba-tool", "dbcheck", "--cross-ncs", "--fix", "--yes"], check=False, timeout=1800)
+        return {"ok": True}
+    fail("Unknown replication action.")
 
 
 def retire_controller():

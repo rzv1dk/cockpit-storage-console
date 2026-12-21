@@ -78,7 +78,7 @@ window.baseStub = (argv, input) => {
     if (cmd === "curl") return argv[argv.length - 1].includes("api.github.com") ? JSON.stringify({tag_name: "v0.1.0"}) : "9.9.9\n";
     if (cmd === "test" && a2 === "/usr/local/sbin/cockpit-plugins-update") return "";
     if (cmd === "/usr/local/sbin/cockpit-storage-console-runner") {
-        if (a1 === "version") return JSON.stringify({version: 9});
+        if (a1 === "version") return JSON.stringify({version: 10});
         if (a1 === "directory-setup") {
             const action = JSON.parse(input).action;
             if (action === "status") return JSON.stringify(window.stubDC ? {installed: true, role: "active directory domain controller", hostname: "nas"}
@@ -101,7 +101,13 @@ window.baseStub = (argv, input) => {
                     {guid: "{31B2F340-016D-11D2-945F-00C04FB984F9}", name: "Default Domain Policy", builtin: true, links: [{container: "DC=lab,DC=example,DC=test", label: "Whole domain"}], drives: []},
                     {guid: "{11111111-2222-3333-4444-555555555555}", name: "Office drives", builtin: false, links: [{container: "OU=Staff,DC=lab,DC=example,DC=test", label: "Staff"}],
                      drives: [{letter: "S:", path: "\\\\nas\\Shared", label: "Shared"}]}]}},
-                "directory-dc": {controllers: {controllers: [{name: "NAS", dns: "nas.lab.example.test", site: "Default-First-Site-Name", self: true}], partitions: 0, neighbors: []},
+                "directory-dc": {"sync-status": {self: "NAS", roles: {pdc: "DC2", schema: "NAS"}, missingAliases: ["DC2"], sysvol: {missing: [], extra: []},
+                        controllers: [{name: "NAS", dns: "nas.lab.example.test", site: "Default-First-Site-Name", self: true},
+                                      {name: "DC2", dns: "dc2.lab.example.test", site: "Default-First-Site-Name", self: false}],
+                        peers: [{name: "DC2", dns: "dc2.lab.example.test", address: "", resolves: false, offset: null}],
+                        partitions: 1, failures: 1, pending: 0,
+                        neighbors: [{peer: "DC2", partition: "DC=lab,DC=example,DC=test", lastSuccess: "", failures: 3, message: "WERR_FILE_NOT_FOUND",
+                                     hint: "This controller can't find the other one in DNS."}], outbound: []},
                     backups: {backups: [{name: "samba-backup-lab.example.test-2026-12-20.tar.bz2", size: 1708465, at: 1797800000}], settings: {}}},
             };
             return JSON.stringify(answers[a1][request.action] || {ok: true});
@@ -125,7 +131,7 @@ window.baseStub = (argv, input) => {
         if (a1 === "about") return JSON.stringify({version: 3, notify: true});
         if (a1 === "path-exists") return JSON.stringify({exists: false});
         if (a1 === "has-command") return JSON.stringify({found: true});
-        if (a1 === "write-setting") return JSON.stringify({saved: a2});
+        if (a1 === "write-setting") { (window.settingsWritten = window.settingsWritten || []).push([a2, input]); return JSON.stringify({saved: a2}); }
     }
     if (cmd === "/usr/local/sbin/cockpit-plugins-update") return "== storage-console\n  installing 9.9.9\n";
     if (cmd === "getent" && a1 === "passwd" && (argv.length === 2 || a2 === "-s")) return [
@@ -140,6 +146,7 @@ window.baseStub = (argv, input) => {
     if (cmd === "pdbedit") return "alice:1001:Alice Example\n";
     if (cmd === "systemctl" && a1 === "show") return "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n";
     if (cmd === "systemd-detect-virt") return "lxc\n";
+    if (cmd === "findmnt" && argv.includes("-rn")) return "/srv/data1 zfs tank/data1 4000000000000 2500000000000\n/srv/data2 zfs tank/data2 2000000000000 500000000000\n/srv/backup\\x20disk ext4 /dev/sdc1 1000000000000 900000000000\n/proc proc proc 0 0\n";
     if (cmd === "findmnt") return "zfs\n";
     if (cmd === "realpath") return argv.at(-1) + "\n";
     if (cmd === "ls" && a2 === "/sys/class/net") return "lo\neth0\n";
@@ -195,6 +202,18 @@ def run(page, base, chassis):
             page.keyboard.press("Escape")
         if name == "users":
             page.wait_for_selector("text=alice", timeout=10000)
+        if name == "settings" and not chassis:
+            row = page.locator("tr", has_text="/srv/data2")
+            row.locator("text=Mounted (zfs)").wait_for(timeout=10000)
+            assert row.locator("text=tank/data2").count() == 1, row.inner_text()
+            page.click("button:has-text('Add data mount')")
+            page.wait_for_selector(".modal select", timeout=5000)
+            options = page.locator(".modal select").first.inner_text()
+            assert "/srv/backup disk — ext4" in options and "/proc" not in options and "/srv/data1" not in options, options
+            page.click(".modal button:text-is('Add')")
+            page.wait_for_selector(".modal", state="detached", timeout=5000)
+            written = page.evaluate("window.settingsWritten")[-1]
+            assert written[0] == "data-mounts" and "/srv/backup disk | ext4" in written[1] and "/srv/data2 | zfs" in written[1], written
         if name == "shares":
             page.wait_for_selector("text=Media", timeout=10000)
         bad = page.locator(".banner.bad").all_inner_texts()
@@ -281,6 +300,13 @@ def run_domain(page, base):
     assert page.locator(".sidebar .sec:text-is('Active Directory')").count() == 1
     page.goto(f"{base}?load=dc5#/domain")
     page.wait_for_selector("text=Fix SYSVOL permissions", timeout=10000)
+    page.wait_for_selector("text=Doesn't resolve", timeout=10000)
+    page.wait_for_selector("text=replication DNS alias of DC2 is missing", timeout=10000)
+    page.wait_for_selector("text=Copy SYSVOL from DC2", timeout=10000)
+    page.click("button:text-is('Re-register DNS records')")
+    page.wait_for_timeout(300)
+    page.locator("tr", has_text="dc2.lab.example.test").locator("button:text-is('Replicate now')").click()
+    page.wait_for_timeout(300)
     page.wait_for_selector("text=samba-backup-lab.example.test-2026-12-20.tar.bz2", timeout=10000)
     shots(page, "domain")
     page.click("button:text-is('Back up now')")
@@ -332,13 +358,15 @@ def run_domain(page, base):
     assert {"action": "delete-user", "name": "ada"} in calls, calls
     members = next(c for c in calls if c["action"] == "set-members")
     assert members["name"] == "Media Team" and sorted(members["members"]) == ["Administrator", "ada"], members
-    for command, action in (("directory-dc", "backup"), ("directory-dns", "add-record"), ("directory-gpo", "add-drive")):
+    for command, action in (("directory-dc", "backup"), ("directory-dns", "add-record"), ("directory-gpo", "add-drive"),
+                            ("directory-dc", "dns-register"), ("directory-dc", "replicate")):
         assert any(c.get("command") == command and c["action"] == action for c in calls), (command, action, calls)
     assert any(c["action"] == "create-ou" and c["name"] == "Sales" for c in calls), calls
     assert any(c["action"] == "unlock" and c["name"] == "ada" for c in calls), calls
     for title in ("changed domain user ada", "deleted domain user ada", "changed the members of domain group Media Team",
                   "backed up the Active Directory domain", "created organisational unit Sales", "added DNS record printer A in lab.example.test",
-                  "added a drive map to group policy Office drives", "unlocked domain user ada"):
+                  "added a drive map to group policy Office drives", "unlocked domain user ada",
+                  "re-registered this controller's DNS records", "replicated now from DC2"):
         assert title in records, (title, records)
     assert not page.locator(".banner.bad").all_inner_texts()
 
