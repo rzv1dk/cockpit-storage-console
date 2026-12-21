@@ -1,7 +1,7 @@
 /* Storage Console – UI. Plain DOM; user data only ever goes into text nodes. */
 "use strict";
 
-const STORAGE_CONSOLE_VERSION = "0.8.8";
+const STORAGE_CONSOLE_VERSION = "0.8.9";
 
 /* ---------------- tiny DOM helpers ---------------- */
 
@@ -51,6 +51,7 @@ const ICONS = {
     info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5h.01"/>',
     up: '<path d="M12 19V5M6 11l6-6 6 6"/>',
     download: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',
+    domain: '<rect x="9" y="3" width="6" height="5" rx="1"/><rect x="3" y="16" width="6" height="5" rx="1"/><rect x="15" y="16" width="6" height="5" rx="1"/><path d="M12 8v4M6 16v-4h12v4"/>',
 };
 function icon(name) {
     const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -284,7 +285,8 @@ const NAV = [
 
 function counts() {
     return {
-        users: S.ids?.users.length, groups: S.ids?.groups.length,
+        users: S.ids && S.ids.users.length + (S.directory?.users.length ?? 0),
+        groups: S.ids && S.ids.groups.length + (S.directory?.groups.length ?? 0),
         shares: S.shares?.shares.length, nfs: S.nfs?.exports.length,
     };
 }

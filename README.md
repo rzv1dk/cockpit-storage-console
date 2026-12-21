@@ -14,6 +14,7 @@ Storage Console is a [Cockpit](https://cockpit-project.org/) page for running a 
 - **Overview**: status tiles (users, shared folders, SMB, NFS, storage health), a warning for any storage problem, recent changes and the file services, in the same layout as every plugin in the collection. At the bottom, **Storage Console version** shows the installed version and the newest on GitHub (the latest release, or the main branch if newer); when there is a newer one, **Update now** installs it with the Updates plugin's installer and offers **Reload Cockpit**. Updating needs [Updates](https://github.com/rzv1dk/cockpit-updates) installed.
 - **Users**: create, edit and delete local accounts; set login and SMB passwords; specify an unused UID and home path; optionally create a private SMB home share; "file access only" accounts; sort by name, UID, GID and other columns.
 - **User groups**: create groups and manage their members. The `sudo` group is shown as *administrators*, and you can't lock yourself out of it.
+- **Active Directory (Samba AD)**: on a domain controller, domain users and groups are listed on the Users and User Groups pages beside local accounts (filter by **Local** or **Domain**), with the same columns, buttons and dialogs: create, edit (names, email, description, groups, allow sign-in), set passwords (optionally requiring a change at next sign-in), delete, set group members, select several to delete, and CSV import and export. Built-in domain accounts and groups (Administrator, Domain Admins and so on) can't be deleted or disabled here. **Settings → Active Directory** installs Samba AD and sets up a new domain on a standalone server; the Overview shows the domain controller's health and replication.
 - **Shared folders (Samba)**: per-user and per-group Read only, Read/Write and Deny permissions; guest access; hidden shares; recycle bin; **Time Machine** targets with an optional size limit; folder sizes and free space on the volume; a folder picker with filtering and quick locations; sortable columns and a read-only filesystem ACL view.
 - **NFS**: per-folder NFS clients (read-only or read/write, root squashing, insecure ports), shown in the Shared Folders table. One list of exports is kept in sync for **both** the kernel NFS server and **NFS-Ganesha**, and you choose which one runs. The running server's configuration is the primary copy.
 - **Services**: independently start/stop and enable/disable at boot smbd, nmbd, NFS, Avahi and WS-Discovery; install supported missing services and dependencies with confirmation (apt).
@@ -26,7 +27,7 @@ Storage Console is a [Cockpit](https://cockpit-project.org/) page for running a 
 
 Privileged actions run through Cockpit's administrative access. Commands use argument arrays, and the few shell snippets are fixed scripts with arguments passed separately. Names and paths are checked before use.
 
-> **Testing status for the current development build:** simulated tests cover sorting, imports, service actions, network-binding validation/config generation and detected-interface targets. Every page is also opened in headless Chrome against a simulated server, with and without a chassis file. No binding has been applied to a live service, and no real account has been created or imported for this build.
+> **Testing status for the current development build:** simulated tests cover sorting, imports, service actions, network-binding validation/config generation and detected-interface targets. Every page is also opened in headless Chrome against a simulated server, with and without a chassis file, and as a domain controller. Domain account and group management runs against a real Samba AD domain controller in CI. Setting up a new domain (provisioning) and network bindings have not been tested against a live server, and no real local account has been created or imported for this build.
 
 ## Requirements
 
@@ -91,6 +92,7 @@ scripts/deploy.sh --uninstall server1
 - **NFS**: exports are written to `/etc/exports.d/storage-console.exports` (kernel NFS) and `/etc/ganesha/storage-console.conf` (NFS-Ganesha, included from `ganesha.conf`; a backup of `ganesha.conf` is saved as `ganesha.conf.storage-console.bak` before the first change). Only the running server is reloaded, and a change it rejects is rolled back. Only one NFS server can run at a time.
 - **LXC containers**: the kernel NFS server needs the host kernel's `nfsd`, which containers can't use, so the option is disabled and NFS-Ganesha is used.
 - **Guest access** also needs `map to guest = bad user` in Samba's `[global]` section.
+- **Active Directory**: setup only creates a new domain, on a standalone server with no Samba shares or accounts yet; it doesn't join an existing domain. It needs a static IPv4 address, a free DNS port 53 and an upstream DNS server, and in an unprivileged LXC container the UID/GID mappings must cover 3000000–3007999 for SYSVOL. The new domain's database, SYSVOL and state are kept in `/var/lib/storage-console-ad-*` (named in `/etc/samba/smb.conf`), not `/var/lib/samba`, so include that folder in backups. The previous `smb.conf` is kept as `smb.conf.storage-console-previous`; if the domain controller doesn't start, it's put back and the new folder is removed. New domain users imported from CSV are disabled and have no password until you set one and allow sign-in. Samba AD can't be uninstalled while the server hosts the domain.
 
 ## Optional Proxmox host health feed
 
@@ -149,7 +151,9 @@ The plugin is plain JavaScript with no build step. The files are in `src/`:
 | `manifest.json` | Cockpit menu entry |
 | `index.html` | page shell |
 | `nas.js` | system layer: commands, config parsing and writing |
-| `app.js` | user interface (plain DOM) |
+| `app.js` | page shell, state and shared helpers (plain DOM) |
+| `pages-*.js` | the pages: Overview, Logs and Settings (`pages-system.js`), Users and User Groups (`pages-users.js`), Shared Folders, SMB and NFS (`pages-shares.js`), Service Status (`pages-services.js`) |
+| `cockpit-storage-console-runner` | the root helper |
 | `app.css` | styles (follows Cockpit's light and dark theme) |
 
 To work on it live, link the folder into your Cockpit user directory and reload the browser after each edit:
@@ -158,7 +162,7 @@ To work on it live, link the folder into your Cockpit user directory and reload 
 ln -s "$PWD/src" ~/.local/share/cockpit/storage-console
 ```
 
-Tests: `node tests/storage-console.test.js`, `node tests/storage-transfer.test.js`, and the browser test `python3 tests/ui/ui.test.py` (needs `pip install playwright` and Google Chrome).
+Tests: `node tests/storage-console.test.js`, `node tests/storage-transfer.test.js`, `python3 tests/runner.test.py`, `python3 tests/logs.test.py`, and the browser test `python3 tests/ui/ui.test.py` (needs `pip install playwright` and Google Chrome). `tests/directory.test.py` runs the root helper's Active Directory commands against a real Samba domain controller; it changes the domain, so it only runs as root with `STORAGE_CONSOLE_AD_TEST=1` on a throwaway server (CI provisions one).
 
 ## Releases
 

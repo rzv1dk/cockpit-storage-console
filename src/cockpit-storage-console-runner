@@ -2,7 +2,7 @@
 # cockpit-storage-console-runner: Storage Console's root helper. Keeps its settings files and change
 # records, and answers the few checks the page used to make with a shell. Installed by the page (and
 # by the installers) as /usr/local/sbin/cockpit-storage-console-runner; changes here are overwritten.
-# version: 7
+# version: 8
 """Commands (JSON on standard output, errors on standard error with exit status 1):
   version | about | migrate
   record                 a change record, as JSON on standard input: {"action", "details", "status", "error"}
@@ -19,7 +19,11 @@
   share-folder PATH [GROUP]    make a shared folder (and missing parents) if needed and, with GROUP, give it to that
                                group with mode 2770; never through a link another user could have made or changed
   directory                    manage accounts on the local Samba AD DC; request as JSON on standard input
-  directory-setup              inspect, install or provision Samba AD; request as JSON on standard input
+                               (list, csv-users, profile, update-profile, create-user, import-user, password, update-user,
+                               enable, disable, delete-user, create-group, set-members, members, delete-group)
+  directory-setup              inspect, install, uninstall or provision Samba AD; request as JSON on standard input
+                               (status, health, install, uninstall, provision)
+  users-csv                    parse a user CSV (username, groups, uid, full_name, home) from standard input
 """
 import contextlib
 import csv
@@ -42,7 +46,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = 7
+VERSION = 8
 RUNNER = "/usr/local/sbin/cockpit-storage-console-runner"
 PREFIX = "" if os.path.realpath(sys.argv[0]) == RUNNER else os.environ.get("COCKPIT_STORAGE_CONSOLE_TEST_ROOT", "")
 P = lambda path: Path(PREFIX + path)  # noqa: E731
@@ -517,9 +521,13 @@ def directory_setup(request):
                 fail("APT would remove other packages too. Review the removal in a terminal.")
             ad_command(args, timeout=900)
             return {"ok": True}
+        if action == "uninstall":
+            fail("The Samba AD package is not installed.")
         if action == "provision" and installed and ad_role() == "standalone server":
             return provision_directory(request)
-        fail("Install the Samba AD DC package first, and use a standalone server for provisioning.")
+        if action == "provision":
+            fail("Install the Samba AD DC package first, and use a standalone server for provisioning.")
+        fail("Unknown Active Directory setup action.")
 
 
 def provision_directory(request):
@@ -586,13 +594,22 @@ def provision_directory(request):
     read only = no
 """)
     options = [f"--configfile={candidate}", "--color=never"]
+    try:
+        return switch_to_directory(base, candidate, options, realm, domain, host, address, password)
+    except BaseException:
+        # Nothing uses the new domain's folder once the previous configuration is back.
+        shutil.rmtree(base, ignore_errors=True)
+        raise
+
+
+def switch_to_directory(base, candidate, options, realm, domain, host, address, password):
     ad_command(["samba-tool", "domain", "provision", f"--realm={realm.upper()}",
                 f"--domain={domain}", "--server-role=dc", "--dns-backend=SAMBA_INTERNAL",
                 f"--host-name={host}", f"--host-ip={address}", f"--targetdir={base}", *options], timeout=180)
     ad_command(["samba-tool", "user", "setpassword", "Administrator", *options], text=f"{password}\n{password}\n")
     ad_command(["samba-tool", "ntacl", "sysvolcheck", *options])
     config = Path("/etc/samba/smb.conf")
-    backup = base / "smb.conf.previous"
+    backup = config.with_name("smb.conf.storage-console-previous")
     shutil.copy2(config, backup)
     units = ["smbd", "nmbd", "winbind"]
     active = [unit for unit in units if ad_command(["systemctl", "is-active", unit], check=False).returncode == 0]
@@ -623,126 +640,243 @@ def provision_directory(request):
     return {"ok": True, "realm": realm, "address": str(address)}
 
 
-def directory_profile(action, username, request):
-    import ldb
+def samdb():
+    """The local domain database, opened as the system (root only)."""
     from samba.auth import system_session
     from samba.param import LoadParm
     from samba.samdb import SamDB
-
-    fields = ("givenName", "sn", "displayName", "mail", "description")
     lp = LoadParm()
     lp.load_default()
-    db = SamDB(lp=lp, session_info=system_session())
-    try:
-        rows = db.search(base=db.domain_dn(), scope=ldb.SCOPE_SUBTREE,
-                         expression=f"(&(objectCategory=person)(objectClass=user)(sAMAccountName={ldb.binary_encode(username)}))",
-                         attrs=list(fields))
-        if len(rows) != 1:
-            fail("Active Directory user not found.")
-        row = rows[0]
-        if action == "profile":
-            return {key: str(row[key][0]) if key in row else "" for key in fields}
-        changes = ldb.Message(row.dn)
-        for key in fields:
-            value = request[key]
-            if not isinstance(value, str) or len(value) > 256 or re.search(r"[\x00-\x1f\x7f]", value):
-                fail("Enter single-line profile fields of at most 256 characters.")
-            if value:
-                changes[key] = ldb.MessageElement(value, ldb.FLAG_MOD_REPLACE, key)
-            elif key in row:
-                changes[key] = ldb.MessageElement([], ldb.FLAG_MOD_DELETE, key)
-        if len(changes):
-            db.modify(changes)
-    except ldb.LdbError as error:
-        fail(str(error.args[-1]))
+    return SamDB(lp=lp, session_info=system_session())
+
+
+UF_ACCOUNTDISABLE, UF_NORMAL_ACCOUNT = 0x2, 0x200
+PROFILE_FIELDS = ("givenName", "sn", "displayName", "mail", "description")
+
+
+def directory_snapshot(db):
+    """Users and groups with their memberships, from one search. Memberships are direct ones plus the primary group,
+    as samba-tool group listmembers shows them."""
+    import ldb
+    from samba.dcerpc import security
+    from samba.ndr import ndr_unpack
+
+    rows = db.search(base=db.domain_dn(), scope=ldb.SCOPE_SUBTREE, expression="(sAMAccountName=*)",
+                     attrs=["objectClass", "objectCategory", "sAMAccountName", "displayName", "userAccountControl",
+                            "primaryGroupID", "objectSid", "member", "isCriticalSystemObject", "description"])
+    def first(row, key, default=""):
+        return str(row[key][0]) if key in row else default
+
+    names = {str(row.dn).casefold(): first(row, "sAMAccountName") for row in rows}
+    users, groups, rid_group = [], {}, {}
+    for row in rows:
+        classes = {str(value).casefold() for value in (row["objectClass"] if "objectClass" in row else [])}
+        name = first(row, "sAMAccountName")
+        builtin = first(row, "isCriticalSystemObject").upper() == "TRUE"
+        if "group" in classes:
+            sid = str(ndr_unpack(security.dom_sid, row["objectSid"][0]))
+            groups[name] = {"name": name, "builtin": builtin, "description": first(row, "description"),
+                            "members": sorted({names.get(str(member).casefold(), "") for member in (row["member"] if "member" in row else [])} - {""},
+                                              key=str.casefold)}
+            rid_group[sid.rsplit("-", 1)[1]] = name
+        elif "user" in classes and "computer" not in classes:
+            flags = int(first(row, "userAccountControl", "0"))
+            if not flags & UF_NORMAL_ACCOUNT:
+                continue
+            users.append({"name": name, "fullname": first(row, "displayName"), "builtin": builtin,
+                          "enabled": not flags & UF_ACCOUNTDISABLE, "primary": first(row, "primaryGroupID")})
+    for user in users:
+        primary = rid_group.get(user.pop("primary"), "")
+        member_of = [group["name"] for group in groups.values() if user["name"] in group["members"]]
+        if primary and primary not in member_of:
+            member_of.append(primary)
+            groups[primary]["members"] = sorted({*groups[primary]["members"], user["name"]}, key=str.casefold)
+            groups[primary].setdefault("primaryOf", []).append(user["name"])
+        user["groups"] = sorted(member_of, key=str.casefold)
+        user["primaryGroup"] = primary
+    for group in groups.values():
+        group.setdefault("primaryOf", [])
+    users.sort(key=lambda user: user["name"].casefold())
+    return users, sorted(groups.values(), key=lambda group: group["name"].casefold())
+
+
+def directory_profile(db, action, username, request):
+    import ldb
+
+    rows = db.search(base=db.domain_dn(), scope=ldb.SCOPE_SUBTREE,
+                     expression=f"(&(objectCategory=person)(objectClass=user)(sAMAccountName={ldb.binary_encode(username)}))",
+                     attrs=list(PROFILE_FIELDS))
+    if len(rows) != 1:
+        fail("Active Directory user not found.")
+    row = rows[0]
+    if action == "profile":
+        return {key: str(row[key][0]) if key in row else "" for key in PROFILE_FIELDS}
+    changes = ldb.Message(row.dn)
+    for key in PROFILE_FIELDS:
+        value = request.get(key, "")
+        if not isinstance(value, str) or len(value) > 256 or re.search(r"[\x00-\x1f\x7f]", value):
+            fail("Enter single-line profile fields of at most 256 characters.")
+        if value:
+            changes[key] = ldb.MessageElement(value, ldb.FLAG_MOD_REPLACE, key)
+        elif key in row:
+            changes[key] = ldb.MessageElement([], ldb.FLAG_MOD_DELETE, key)
+    if len(changes):
+        db.modify(changes)
     return {"ok": True}
+
+
+def directory_names(request, key, limit=1000):
+    values = request.get(key, [])
+    if not isinstance(values, list) or len(values) > limit:
+        fail("Invalid account list.")
+    return list(dict.fromkeys(name_from_value(value) for value in values))
 
 
 def directory_accounts(request):
     need_root()
-    env = {"PATH": SAFE_PATH, "LC_ALL": "C.UTF-8", "HOME": "/root"}
-
-    def run(argv, text=""):
-        result = subprocess.run(argv, input=text, capture_output=True, text=True,
-                                env=env, timeout=30, start_new_session=True)
-        if result.returncode:
-            fail(result.stderr.strip() or "Samba could not complete the operation.")
-        return result.stdout.strip()
-
-    if run(["testparm", "-s", "--parameter-name=server role"]) != "active directory domain controller":
+    if ad_role() != "active directory domain controller":
         fail("Active Directory account management requires a Samba domain controller.")
 
     def samba(*args, text=""):
-        return run(["samba-tool", *args, "--color=never"], text)
+        return ad_command(["samba-tool", *args, "--color=never"], text).stdout.strip()
 
     def name(key):
         return name_from_value(request[key])
 
-    action = request["action"]
-    if action in ("profile", "update-profile"):
-        return directory_profile(action, name("name"), request)
-    if action == "list":
-        available = set(samba("user", "list", "--hide-disabled").splitlines())
-        return {
-            "domain": run(["testparm", "-s", "--parameter-name=workgroup"]),
-            "users": [{"name": user, "enabled": user in available} for user in samba("user", "list").splitlines()],
-            "groups": samba("group", "list").splitlines(),
-        }
-    if action == "csv-users":
-        users = samba("user", "list").splitlines()
-        groups = samba("group", "list").splitlines()
-        memberships = {user.casefold(): [] for user in users}
-        for group in groups:
-            for user in samba("group", "listmembers", name_from_value(group)).splitlines():
-                if user.casefold() in memberships:
-                    memberships[user.casefold()].append(group)
-        return {"users": [{"username": user, "groups": memberships[user.casefold()]} for user in users],
-                "groups": groups}
-    if action == "import-user":
-        username = name("name")
-        groups = request["groups"]
-        if not isinstance(groups, list) or len(groups) > 100:
-            fail("Invalid group list.")
-        actual = {group.casefold(): group for group in samba("group", "list").splitlines()}
-        selected = [actual.get(name_from_value(group).casefold()) for group in groups]
-        if None in selected:
-            fail("One or more groups no longer exist.")
-        import ldb
-        from samba.auth import system_session
-        from samba.param import LoadParm
-        from samba.samdb import SamDB
-        lp = LoadParm()
-        lp.load_default()
-        db = SamDB(lp=lp, session_info=system_session())
+    import ldb
+    db = samdb()
+    users, groups = directory_snapshot(db)
+    user_names = {user["name"].casefold(): user for user in users}
+    group_names = {group["name"].casefold(): group for group in groups}
+
+    def existing_user(value):
+        user = user_names.get(value.casefold())
+        if not user:
+            fail(f"Active Directory user {value} not found.")
+        return user
+
+    def existing_group(value):
+        group = group_names.get(value.casefold())
+        if not group:
+            fail(f"Active Directory group {value} not found.")
+        return group
+
+    def set_groups(username, wanted):
+        """Make username a direct member of exactly the groups in wanted. Its primary group is left as it is."""
+        user = existing_user(username)
+        current = {group for group in user["groups"] if group != user["primaryGroup"]}
+        wanted = {existing_group(group)["name"] for group in wanted} - {user["primaryGroup"]}
+        apply_memberships([(group, True) for group in sorted(wanted - current)]
+                          + [(group, False) for group in sorted(current - wanted)], user["name"])
+
+    def apply_memberships(changes, member):
         db.transaction_start()
         try:
-            db.newuser(username, None, useusernameascn=True, setpassword=False)
-            for group in dict.fromkeys(selected):
-                db.add_remove_group_members(group, [username], add_members_operation=True)
+            for group, add_member in changes:
+                db.add_remove_group_members(group, [member], add_members_operation=add_member)
             db.transaction_commit()
-        except Exception as error:
+        except Exception:
             db.transaction_cancel()
-            if isinstance(error, ldb.LdbError):
-                fail(str(error.args[-1]))
             raise
-        return {"ok": True}
-    if action == "members":
-        return {"members": samba("group", "listmembers", name("name")).splitlines()}
-    if action in ("create-user", "password"):
-        password = ad_password(request)
-        # Samba prompts twice. Keep the password out of the process arguments and the audit log.
-        options = ["--must-change-at-next-login"] if request.get("mustChange") is True else []
-        samba("user", "create" if action == "create-user" else "setpassword",
-              name("name"), *options, text=f"{password}\n{password}\n")
-    elif action in ("enable", "disable"):
-        samba("user", action, name("name"))
-    elif action == "create-group":
-        samba("group", "add", name("name"))
-    elif action in ("add-member", "remove-member"):
-        samba("group", "addmembers" if action == "add-member" else "removemembers",
-              name("name"), name("member"))
-    else:
-        fail("Unknown Active Directory action.")
+
+    action = request["action"]
+    try:
+        if action in ("profile", "update-profile"):
+            return directory_profile(db, action, existing_user(name("name"))["name"], request)
+        if action == "list":
+            return {"domain": ad_command(["testparm", "-s", "--parameter-name=workgroup"]).stdout.strip(),
+                    "users": users, "groups": groups}
+        if action == "csv-users":
+            return {"users": [{"username": user["name"], "groups": user["groups"]} for user in users],
+                    "groups": [group["name"] for group in groups]}
+        if action == "import-user":
+            username = name("name")
+            if username.casefold() in user_names:
+                fail(f"Active Directory user {username} already exists.")
+            selected = [existing_group(group)["name"] for group in directory_names(request, "groups", 100)]
+            db.transaction_start()
+            try:
+                db.newuser(username, None, useusernameascn=True, setpassword=False)
+                for group in selected:
+                    db.add_remove_group_members(group, [username], add_members_operation=True)
+                db.transaction_commit()
+            except Exception:
+                db.transaction_cancel()
+                raise
+        elif action == "create-user":
+            username = name("name")
+            if username.casefold() in user_names:
+                fail(f"Active Directory user {username} already exists.")
+            selected = [existing_group(group)["name"] for group in directory_names(request, "groups", 100)]
+            password = ad_password(request)
+            # Samba prompts twice. Keep the password out of the process arguments and the change records.
+            options = ["--must-change-at-next-login"] if request.get("mustChange") is True else []
+            samba("user", "create", username, *options, text=f"{password}\n{password}\n")
+            db = samdb()
+            if request.get("displayName"):
+                directory_profile(db, "update-profile", username, {"displayName": request["displayName"]})
+            apply_memberships([(group, True) for group in selected], username)
+        elif action == "password":
+            username = existing_user(name("name"))["name"]
+            password = ad_password(request)
+            options = ["--must-change-at-next-login"] if request.get("mustChange") is True else []
+            samba("user", "setpassword", username, *options, text=f"{password}\n{password}\n")
+        elif action == "update-user":
+            user = existing_user(name("name"))
+            if user["builtin"] and request.get("enabled") is False:
+                fail(f"{user['name']} is a built-in account and stays enabled here.")
+            directory_profile(db, "update-profile", user["name"], request)
+            if "groups" in request:
+                set_groups(user["name"], directory_names(request, "groups", 500))
+            if isinstance(request.get("enabled"), bool) and request["enabled"] != user["enabled"]:
+                samba("user", "enable" if request["enabled"] else "disable", user["name"])
+        elif action in ("enable", "disable"):
+            user = existing_user(name("name"))
+            if user["builtin"] and action == "disable":
+                fail(f"{user['name']} is a built-in account and stays enabled here.")
+            samba("user", action, user["name"])
+        elif action == "delete-user":
+            user = existing_user(name("name"))
+            if user["builtin"]:
+                fail(f"{user['name']} is a built-in account and can't be deleted.")
+            samba("user", "delete", user["name"])
+        elif action == "create-group":
+            group = name("name")
+            if group.casefold() in group_names:
+                fail(f"Active Directory group {group} already exists.")
+            samba("group", "add", group)
+            members = [existing_user(member)["name"] for member in directory_names(request, "members")]
+            if members:
+                db = samdb()
+                db.add_remove_group_members(group, members, add_members_operation=True)
+        elif action == "set-members":
+            group = existing_group(name("name"))
+            wanted = {existing_user(member)["name"] for member in directory_names(request, "members")}
+            # Members through their primary group aren't in the member attribute; they stay members.
+            current = set(group["members"]) - set(group["primaryOf"])
+            add, remove = sorted(wanted - current - set(group["primaryOf"])), sorted(current - wanted)
+            db.transaction_start()
+            try:
+                if add:
+                    db.add_remove_group_members(group["name"], add, add_members_operation=True)
+                if remove:
+                    db.add_remove_group_members(group["name"], remove, add_members_operation=False)
+                db.transaction_commit()
+            except Exception:
+                db.transaction_cancel()
+                raise
+            return {"ok": True, "added": add, "removed": remove}
+        elif action == "delete-group":
+            group = existing_group(name("name"))
+            if group["builtin"]:
+                fail(f"{group['name']} is a built-in group and can't be deleted.")
+            samba("group", "delete", group["name"])
+        elif action == "members":
+            return {"members": existing_group(name("name"))["members"]}
+        else:
+            fail("Unknown Active Directory action.")
+    except ldb.LdbError as error:
+        fail(str(error.args[-1]))
     return {"ok": True}
 
 

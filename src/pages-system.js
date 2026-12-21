@@ -127,27 +127,27 @@ function directorySettingsPanel() {
     const directory = S.directory;
     const setup = S.directorySetup;
     const standalone = setup && ["", "standalone server"].includes(setup.role);
+    const installing = S.installing.has("samba-ad-dc");
     return h("div", { class: "panel" },
-        h("div", { class: "panel-title" }, icon("users"), "Active Directory"),
+        h("div", { class: "panel-title" }, icon("domain"), "Active Directory", " ",
+            setup ? badge(setup.role === "active directory domain controller" ? "Domain controller" : setup.role === "member server" ? "Domain member"
+                : setup.installed ? "Installed, no domain" : "Not installed", setup.role === "active directory domain controller" ? "ok" : "") : null),
+        errBanner("directory"),
+        errBanner("directorySetup"),
         h("div", { class: "panel-body" },
-            errBanner("directory"),
-            errBanner("directorySetup"),
-            h("p", {}, directory ? `Domain: ${directory.domain}`
-                : S.ids?.dc ? "This server is a Samba domain controller. Enable administrative access to manage domain accounts."
-                    : "This server is not configured as a Samba domain controller."),
-            directory ? btn("Reset domain password…", directoryPasswordPicker) : null,
-            standalone ? btn(setup.installed ? "Set up a new domain…" : "Install Samba AD…",
-                setup.installed ? directoryProvisionModal : directoryInstallModal,
-                { kind: "primary", disabled: S.admin !== true }) : null,
-            standalone && setup.installed ? btn("Uninstall Samba AD…", () => confirmModal(
-                "Uninstall Samba AD", "Remove the Samba AD package from this standalone server? Configuration files will be retained.",
-                "Uninstall", async () => {
-                    await NAS.directorySetup("uninstall", { confirm: true });
-                    toast("Samba AD package removed.");
-                    await loadDirectorySetup();
-                }), { kind: "danger" }) : null,
-            setup?.role === "active directory domain controller" ?
-                helpText("To uninstall Samba AD here, demote this controller first. Package removal is blocked while it hosts the domain.") : null));
+            h("p", {}, directory ? `This server is the domain controller for ${directory.domain}. Domain users and groups are on the Users and User Groups pages, beside local accounts.`
+                : S.ids?.dc ? "This server is a Samba domain controller."
+                    : setup?.installed ? "Samba AD is installed. Set up a new domain to make this server its domain controller."
+                        : "Make this server the domain controller of a new Samba Active Directory domain, so Windows and Mac computers can sign in with domain accounts."),
+            h("div", { class: "row" },
+                directory ? btn("Open domain users", () => { S.accountType = "domain"; cockpit.location.go(["users"]) }) : null,
+                standalone && !setup.installed ? btn(installing ? "Installing…" : "Install Samba AD", directoryInstallModal,
+                    { kind: "primary", ic: "download", disabled: S.admin !== true || S.installing.size > 0 }) : null,
+                standalone && setup.installed ? btn("Set up a new domain…", directoryProvisionModal, { kind: "primary", disabled: S.admin !== true }) : null,
+                standalone && setup.installed ? btn("Uninstall Samba AD", directoryUninstallModal, { kind: "danger", disabled: S.admin !== true }) : null),
+            setup?.role === "active directory domain controller"
+                ? h("p", { class: "help" }, "Samba AD can't be uninstalled while this server hosts the domain. Demote the controller in a terminal first.") : null,
+            standalone ? h("p", { class: "help" }, "Setup creates a new domain only; it doesn't join an existing one. It needs a static IPv4 address, a free DNS port (53) and, in an unprivileged LXC, UID/GID mappings that cover 3000000–3007999.") : null));
 }
 
 async function loadDirectorySetup() {
@@ -163,11 +163,25 @@ async function loadDirectorySetup() {
 }
 
 function directoryInstallModal() {
-    confirmModal("Install Samba Active Directory",
-        "Install the Samba AD domain controller package from this server’s APT repositories? This does not create or join a domain.",
-        "Install", async () => {
-            await NAS.directorySetup("install");
-            toast("Samba AD package installed.");
+    openModal({
+        title: "Install Samba AD", size: "small", saveLabel: "Install",
+        render: () => h("p", {}, "Install the Samba AD domain controller package (samba-ad-dc) from the NAS container's configured apt repositories? This doesn't create or join a domain."),
+        onSave: async () => {
+            S.installing.add("samba-ad-dc"); render();
+            try {
+                await NAS.installDirectory();
+                toast("samba-ad-dc installed");
+            } finally { S.installing.delete("samba-ad-dc"); render() }
+            await loadDirectorySetup();
+        },
+    });
+}
+
+function directoryUninstallModal() {
+    confirmModal("Uninstall Samba AD", "Remove the samba-ad-dc package from this standalone server? Its configuration files are kept.",
+        "Uninstall", async () => {
+            await NAS.uninstallDirectory();
+            toast("samba-ad-dc removed");
             await loadDirectorySetup();
         });
 }
@@ -180,35 +194,20 @@ function directoryProvisionModal() {
             h("p", { class: "full help" }, "This creates a new domain and switches this standalone Samba server to a domain controller. It does not join an existing domain."),
             field("DNS domain", textIn(m, "realm", { placeholder: "lab.example.test" })),
             field("Short domain name", textIn(m, "domain", { placeholder: "LAB" })),
-            field("Static server IPv4 address", textIn(m, "address")),
-            field("Upstream DNS IPv4 address", textIn(m, "forwarder")),
+            field("Static server IPv4 address", textIn(m, "address", { placeholder: "192.168.1.10", spellcheck: "false" })),
+            field("Upstream DNS IPv4 address", textIn(m, "forwarder", { placeholder: "192.168.1.1", spellcheck: "false" }),
+                helpText("Names outside the domain are looked up here.")),
             field("Domain Administrator password", h("input", { type: "password", autocomplete: "new-password", oninput: e => { m.password = e.target.value; } })),
             field("Confirm password", h("input", { type: "password", autocomplete: "new-password", oninput: e => { m.confirmation = e.target.value; } })),
             checkIn(m, "confirm", "I want this standalone server to become a controller for a new domain")),
         onSave: async () => {
-            if (!m.password || m.password !== m.confirmation) throw new Error("Enter matching passwords.");
+            if (!m.password || m.password !== m.confirmation) throw new Error("Passwords don't match.");
             if (!m.confirm) throw new Error("Confirm that you want to create a new domain.");
-            const { realm, domain, address, forwarder, password, confirm } = m;
-            const result = await NAS.directorySetup("provision", { realm, domain, address, forwarder, password, confirm });
-            await NAS.recordChange(`Created Active Directory domain ${result.realm}`);
-            toast(`Created ${result.realm}. Configure this host and domain clients to use ${result.address} for AD DNS.`);
+            const { realm, domain, address, forwarder, password } = m;
+            const result = await NAS.provisionDirectory({ realm, domain, address, forwarder, password });
+            toast(`Domain ${result.realm} created. Point this server and domain computers at ${result.address} for DNS.`);
             await load("ids", "services");
             await loadDirectorySetup();
-        },
-    });
-}
-
-function directoryPasswordPicker() {
-    const m = { name: "" };
-    const dialog = openModal({
-        title: "Reset domain password", saveLabel: "Continue", size: "small",
-        render: () => field("Domain user", selectIn(m, "name", [["", "Choose a user"],
-            ...S.directory.users.map(user => [user.name, qualifiedAccount(user.name)]).sort((a, b) => a[0].localeCompare(b[0]))])),
-        onSave: () => {
-            const user = S.directory.users.find(user => user.name === m.name);
-            if (!user) throw new Error("Choose a domain user.");
-            dialog.close();
-            directoryPassword(user);
         },
     });
 }
@@ -244,8 +243,8 @@ function directoryHealthPanel() {
         }
     }
     return h("div", { class: "panel" },
-        h("div", { class: "panel-title" }, icon("users"), "Active Directory", " ", badge(label, tone),
-            h("span", { class: "spacer" }), btn("Refresh", () => loadDirectoryHealth().then(render), { disabled: S.admin !== true })),
+        h("div", { class: "panel-title" }, icon("domain"), "Active Directory", " ", badge(label, tone),
+            h("span", { class: "spacer" }), btn("Refresh", () => loadDirectoryHealth().then(render), { ic: "refresh", disabled: S.admin !== true })),
         h("div", { class: "panel-body" }, health?.realm ? h("p", {}, `Domain: ${health.realm}`) : null, h("p", {}, detail)));
 }
 

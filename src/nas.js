@@ -42,7 +42,7 @@ const NAS = (() => {
     /* The root helper (cockpit-storage-console-runner): settings files, change records and a few checks.
        It ships beside this file and is installed as root when missing or out of date. */
     const RUNNER = "/usr/local/sbin/cockpit-storage-console-runner";
-    const RUNNER_VERSION = 7;
+    const RUNNER_VERSION = 8;
     const helper = async (args, opts = {}) => JSON.parse(await run([RUNNER, ...args], opts));
     let helperReady = null;
     function ensureHelper() {
@@ -145,13 +145,36 @@ const NAS = (() => {
         await ensureHelper();
         return helper(["directory-setup"], { input: JSON.stringify({ action, ...fields }) });
     }
+    /* Domain accounts and setup. Changes go through the change-record wrapper below, like local accounts. */
+    const createDirectoryUser = (name, { password, displayName = "", groups = [], mustChange = false }) =>
+        directory("create-user", { name, password, displayName, groups, mustChange });
+    const updateDirectoryUser = (name, fields) => directory("update-user", { name, ...fields });
+    const setDirectoryPassword = (name, password, mustChange = false) => directory("password", { name, password, mustChange });
+    const deleteDirectoryUser = name => directory("delete-user", { name });
+    const createDirectoryGroup = (name, members = []) => directory("create-group", { name, members });
+    const setDirectoryGroupMembers = (name, members) => directory("set-members", { name, members });
+    const deleteDirectoryGroup = name => directory("delete-group", { name });
+    async function importDirectoryUsers(rows) {
+        const results = [];
+        for (const row of rows) {
+            if (row.status !== "ready") { results.push(row); continue }
+            try {
+                await directory("import-user", { name: row.name, groups: row.groups });
+                results.push({ ...row, status: "created", reason: "Disabled until a password is set and sign-in is allowed" });
+            } catch (e) { results.push({ ...row, status: "failed", reason: e.message }) }
+        }
+        return results;
+    }
+    const installDirectory = () => directorySetup("install");
+    const uninstallDirectory = () => directorySetup("uninstall", { confirm: true });
+    const provisionDirectory = fields => directorySetup("provision", { ...fields, confirm: true });
     async function parseUsersCsv(text) {
         await ensureHelper();
         return (await helper(["users-csv"], { input: text })).users;
     }
     async function shareDirectory() {
         const dc = await isDomainController();
-        if (dc) return directory("list");
+        if (dc) { const list = await directory("list"); return { ...list, groups: list.groups.map(group => group.name) } }
         const domain = (await tryRun(["wbinfo", "--own-domain"], { admin: false })).trim();
         const role = (await tryRun(["testparm", "-s", "--parameter-name=server role"], { admin: false })).trim();
         if (!domain || role !== "member server") return null;
@@ -1679,12 +1702,18 @@ const NAS = (() => {
         saveSmbSigning: () => "changed SMB signing", saveHealthFeed: () => "set the host health report file",
         saveDataMounts: () => "changed the expected data mounts", installDependency: a => `installed ${who(a) || "a package"}`,
         importUsers: () => "imported users",
+        createDirectoryUser: a => `created domain user ${who(a)}`, updateDirectoryUser: a => `changed domain user ${who(a)}`,
+        setDirectoryPassword: a => `set the domain password of ${who(a)}`, deleteDirectoryUser: a => `deleted domain user ${who(a)}`,
+        createDirectoryGroup: a => `created domain group ${who(a)}`, setDirectoryGroupMembers: a => `changed the members of domain group ${who(a)}`,
+        deleteDirectoryGroup: a => `deleted domain group ${who(a)}`, importDirectoryUsers: () => "imported domain users",
+        installDirectory: () => "installed Samba AD", uninstallDirectory: () => "removed Samba AD",
+        provisionDirectory: a => `created Active Directory domain ${a?.realm || ""}`,
     };
     /* Details for a record: the arguments, without anything secret. */
     const SECRET = /pass(word)?|secret|token|key/i;
     const describeArgs = args => (JSON.stringify(args, (k, v) => SECRET.test(k) ? undefined : v, 2) || "").slice(0, 8000);
     const recorded = (name, fn) => async (...args) => {
-        const details = /Password$/.test(name) ? "" : describeArgs(args);
+        const details = /Password$/.test(name) ? describeArgs(args.slice(0, 1)) : describeArgs(args);
         try {
             const result = await fn(...args);
             void recordChange(CHANGES[name](...args).trim(), details);
@@ -1694,7 +1723,9 @@ const NAS = (() => {
             throw e;
         }
     };
-    const RECORDED = { createUser, updateUser, deleteUser, setLinuxPassword, setSambaPassword, setSambaEnabled, createGroup, setGroupMembers, deleteGroup, saveShare, deleteShare, saveNfs, switchNfs, serviceAction, installService, saveBinding, saveSmbProtocol, saveSmbSigning, saveHealthFeed, saveDataMounts, installDependency, importUsers };
+    const RECORDED = { createUser, updateUser, deleteUser, setLinuxPassword, setSambaPassword, setSambaEnabled, createGroup, setGroupMembers, deleteGroup, saveShare, deleteShare, saveNfs, switchNfs, serviceAction, installService, saveBinding, saveSmbProtocol, saveSmbSigning, saveHealthFeed, saveDataMounts, installDependency, importUsers,
+        createDirectoryUser, updateDirectoryUser, setDirectoryPassword, deleteDirectoryUser, createDirectoryGroup, setDirectoryGroupMembers,
+        deleteDirectoryGroup, importDirectoryUsers, installDirectory, uninstallDirectory, provisionDirectory };
     const R = Object.fromEntries(Object.entries(RECORDED).map(([name, fn]) => [name, recorded(name, fn)]));
 
     return {

@@ -45,6 +45,16 @@ jobs:
           python3 tests/runner.test.py
           python3 tests/logs.test.py
 
+      - name: Active Directory against a real Samba domain controller
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -qq update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y samba-ad-dc python3-samba >/dev/null
+          sudo systemctl stop smbd nmbd winbind samba-ad-dc 2>/dev/null || true
+          sudo mv /etc/samba/smb.conf /etc/samba/smb.conf.packaged
+          sudo samba-tool domain provision --realm=LAB.EXAMPLE.TEST --domain=LAB --server-role=dc --host-name=dc1 \
+            --dns-backend=SAMBA_INTERNAL --adminpass="Ci-$(openssl rand -hex 12)-Aa1!" >/dev/null
+          sudo STORAGE_CONSOLE_AD_TEST=1 /usr/bin/python3 tests/directory.test.py
+
       - name: Run simulated safety tests
         run: |
           node tests/storage-console.test.js
@@ -137,4 +147,4 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" build/*.deb build/*.tar.gz build/install.sh build/SHA256SUMS \
             --title "Storage Console $GITHUB_REF_NAME" --generate-notes \
-            --notes "Automated tests passed, including browser tests of the interface. The host health collector is optional and must be installed separately after review."
+            --notes "Automated tests passed, including browser tests of the interface and domain account management against a real Samba AD domain controller. Setting up a new domain has not been tested end to end. The host health collector is optional and must be installed separately after review."

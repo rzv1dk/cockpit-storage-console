@@ -78,17 +78,26 @@ window.baseStub = (argv, input) => {
     if (cmd === "curl") return argv[argv.length - 1].includes("api.github.com") ? JSON.stringify({tag_name: "v0.1.0"}) : "9.9.9\n";
     if (cmd === "test" && a2 === "/usr/local/sbin/cockpit-plugins-update") return "";
     if (cmd === "/usr/local/sbin/cockpit-storage-console-runner") {
-        if (a1 === "version") return JSON.stringify({version: 7});
+        if (a1 === "version") return JSON.stringify({version: 8});
         if (a1 === "directory-setup") {
             const action = JSON.parse(input).action;
-            if (action === "status") return JSON.stringify({installed: false, role: "standalone server", hostname: "nas"});
-            if (action === "health") return JSON.stringify({configured: false});
+            if (action === "status") return JSON.stringify(window.stubDC ? {installed: true, role: "active directory domain controller", hostname: "nas"}
+                : {installed: false, role: "standalone server", hostname: "nas"});
+            if (action === "health") return JSON.stringify(window.stubDC ? {configured: true, role: "active directory domain controller", realm: "LAB.EXAMPLE.TEST", running: true, partitions: 0, peers: 0, failures: 0, pending: 0}
+                : {configured: false});
             throw new Error(`Unexpected directory setup action: ${action}`);
+        }
+        if (a1 === "directory" && window.stubDC) {
+            const request = JSON.parse(input);
+            (window.directoryCalls = window.directoryCalls || []).push(request);
+            if (request.action === "list") return JSON.stringify(window.stubDirectory);
+            if (request.action === "profile") return JSON.stringify({givenName: "Ada", sn: "Lab", displayName: "Ada Lab", mail: "", description: ""});
+            return JSON.stringify({ok: true});
         }
         if (a1 === "write-file") return JSON.stringify({saved: "file"});
         if (a1 === "make-home") return JSON.stringify({made: a2});
         if (a1 === "migrate") return JSON.stringify({done: []});
-        if (a1 === "record") { (window.records = window.records || []).push(argv); return JSON.stringify({id: "20261215T100000Z-0a1b2c3d"}); }
+        if (a1 === "record") { (window.records = window.records || []).push(JSON.parse(input).action); return JSON.stringify({id: "20261215T100000Z-0a1b2c3d"}); }
         if (a1 === "logs") return JSON.stringify({timezone: "Etc/UTC", hours: 168, entries: [
             {at: Math.floor(Date.now() / 1000) - 600, title: "created user alice", user: "tester", status: "ok", ref: "20261215T100000Z-0a1b2c3d"},
             {at: Math.floor(Date.now() / 1000) - 900, title: "deleted shared folder Old", user: "tester", status: "failed", error: "no such share", ref: "20261215T095500Z-0a1b2c3e"}]});
@@ -116,7 +125,7 @@ window.baseStub = (argv, input) => {
     if (cmd === "ls" && a2 === "/sys/class/net") return "lo\neth0\n";
     if (cmd === "ip" && a1 === "-j") return JSON.stringify([{ ifname: "lo" },
         { ifname: "eth0", addr_info: [{ family: "inet", local: "192.0.2.13", prefixlen: 24 }] }]);
-    if (cmd === "testparm") return "";
+    if (cmd === "testparm") return window.stubDC && argv.includes("--parameter-name=server role") ? "active directory domain controller\n" : "";
     if (cmd === "python3" && argv.includes("-c")) return JSON.stringify(window.stubChassis || null);
     if (cmd === "test" && a1 === "-x") return { fail: "missing", status: 1 };
     if (cmd === "command" || cmd === "sh") return "";
@@ -173,6 +182,78 @@ def run(page, base, chassis):
         EXECUTED.extend(page.evaluate("window.execCommands"))
 
 
+DIRECTORY = {
+    "domain": "LAB",
+    "users": [
+        {"name": "Administrator", "fullname": "", "builtin": True, "enabled": True, "primaryGroup": "Domain Users",
+         "groups": ["Domain Admins", "Domain Users"]},
+        {"name": "ada", "fullname": "Ada Lab", "builtin": False, "enabled": True, "primaryGroup": "Domain Users",
+         "groups": ["Domain Users", "Media Team"]},
+    ],
+    "groups": [
+        {"name": "Domain Admins", "builtin": True, "description": "", "members": ["Administrator"], "primaryOf": []},
+        {"name": "Domain Users", "builtin": True, "description": "", "members": ["Administrator", "ada"], "primaryOf": ["Administrator", "ada"]},
+        {"name": "Media Team", "builtin": False, "description": "Media library", "members": ["ada"], "primaryOf": []},
+    ],
+}
+
+
+def run_domain(page, base):
+    """A domain controller: domain accounts sit beside local ones and behave like them."""
+    calls, records = [], []
+
+    def collect():
+        page.wait_for_timeout(300)  # change records are written after the change
+        calls.extend(page.evaluate("window.directoryCalls || []"))
+        records.extend(page.evaluate("window.records || []"))
+    files = dict(FILES)
+    page.add_init_script(f"window.stubFiles = {json.dumps(files)};\nwindow.stubDC = true;\n"
+                         f"window.stubDirectory = {json.dumps(DIRECTORY)};\n" + SERVER)
+    page.goto(f"{base}?load=dc#/users")
+    page.wait_for_selector("text=LAB\\ada", timeout=10000)
+    shots(page, "users-domain")
+    row = page.locator("tr", has_text="LAB\\ada")
+    assert row.locator("text=Media Team").count() == 1 and row.locator("text=Ada Lab").count() == 1
+    assert row.locator("button").all_inner_texts() == ["Edit", "Password", "Delete"], row.locator("button").all_inner_texts()
+    admin = page.locator("tr", has_text="LAB\\Administrator")
+    assert admin.locator("button").all_inner_texts() == ["Edit", "Password"] and admin.locator("input[type=checkbox]").is_disabled()
+    # Users count in the sidebar includes domain accounts (2 local + 2 domain).
+    assert page.locator(".sidebar a.active .count").inner_text() == "4", page.locator(".sidebar a.active .count").inner_text()
+    row.locator("button:text-is('Edit')").click()
+    page.wait_for_selector(".modal >> text=Allow sign-in to the domain", timeout=5000)
+    page.locator(".modal label.check", has_text="Allow sign-in").locator("input").uncheck()
+    page.click(".modal button:text-is('Save')")
+    page.wait_for_selector(".modal", state="detached", timeout=5000)
+    row.locator("button:text-is('Delete')").click()
+    page.click(".modal button:text-is('Delete')")
+    page.wait_for_selector(".modal", state="detached", timeout=5000)
+    collect()
+    page.goto(f"{base}?load=dc2#/groups")
+    page.wait_for_selector("text=LAB\\Media Team", timeout=10000)
+    shots(page, "groups-domain")
+    team = page.locator("tr", has_text="LAB\\Media Team")
+    assert team.locator("button").all_inner_texts() == ["Members", "Delete"]
+    assert page.locator("tr", has_text="LAB\\Domain Admins").locator("button").all_inner_texts() == ["Members"]
+    team.locator("button:text-is('Members')").click()
+    page.locator(".modal label.check", has_text="Administrator").locator("input").check()
+    page.click(".modal button:text-is('Save')")
+    page.wait_for_selector(".modal", state="detached", timeout=5000)
+    collect()
+    page.goto(f"{base}?load=dc3#/settings")
+    page.wait_for_selector(".panel-title:has-text('Active Directory') >> text=Domain controller", timeout=10000)
+    shots(page, "settings-domain")
+    page.goto(f"{base}?load=dc4#/overview")
+    page.wait_for_selector("text=Domain controller · no replication peers reported", timeout=10000)
+    update = next(c for c in calls if c["action"] == "update-user")
+    assert update["name"] == "ada" and update["enabled"] is False and update["groups"] == ["Media Team"], update
+    assert {"action": "delete-user", "name": "ada"} in calls, calls
+    members = next(c for c in calls if c["action"] == "set-members")
+    assert members["name"] == "Media Team" and sorted(members["members"]) == ["Administrator", "ada"], members
+    for title in ("changed domain user ada", "deleted domain user ada", "changed the members of domain group Media Team"):
+        assert title in records, (title, records)
+    assert not page.locator(".banner.bad").all_inner_texts()
+
+
 EXECUTED = []
 with tempfile.TemporaryDirectory() as folder:
     web = Path(folder)
@@ -201,6 +282,11 @@ with tempfile.TemporaryDirectory() as folder:
             page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
             run(page, base, chassis)
             page.close()
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        page.on("pageerror", lambda e: errors.append(f"{e}"))
+        page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+        run_domain(page, base)
+        page.close()
         locked = browser.new_page(viewport={"width": 1280, "height": 900})
         locked.add_init_script("window.limitedAccess = true;")
         locked.goto(f"{base}?load=locked#/users")
@@ -219,4 +305,4 @@ helper.shutil.which = lambda program, path=None: "/usr/bin/" + program
 assert len(EXECUTED) > 10, EXECUTED
 for argv in EXECUTED:
     helper.check_argv(argv)
-print("All ten pages rendered without script errors; Logs shows change records; the Overview's version check and update work; the chassis illustration is hidden without a chassis file and drawn with one.")
+print("All ten pages rendered without script errors; Logs shows change records; the Overview's version check and update work; the chassis illustration is hidden without a chassis file and drawn with one; on a domain controller, domain users and groups have the same columns, actions and change records as local ones.")
