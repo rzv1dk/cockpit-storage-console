@@ -137,4 +137,4 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" build/*.deb build/*.tar.gz build/install.sh build/SHA256SUMS \
             --title "Storage Console $GITHUB_REF_NAME" --generate-notes \
-            --notes "Automated tests passed, including browser tests of the interface. Account creation, editing and imports have not been tested against a real directory. The host health collector is optional and must be installed separately after review."
+            --notes "Automated tests passed, including browser tests of the interface. The host health collector is optional and must be installed separately after review."

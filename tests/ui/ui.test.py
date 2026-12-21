@@ -72,13 +72,19 @@ window.stubSpawn = (argv, input, options) => {
     }
     return window.baseStub(argv, input, options);
 };
-window.baseStub = argv => {
+window.baseStub = (argv, input) => {
     const [cmd, a1, a2] = argv;
     window.ranCommands.push(argv);
     if (cmd === "curl") return argv[argv.length - 1].includes("api.github.com") ? JSON.stringify({tag_name: "v0.1.0"}) : "9.9.9\n";
     if (cmd === "test" && a2 === "/usr/local/sbin/cockpit-plugins-update") return "";
     if (cmd === "/usr/local/sbin/cockpit-storage-console-runner") {
         if (a1 === "version") return JSON.stringify({version: 7});
+        if (a1 === "directory-setup") {
+            const action = JSON.parse(input).action;
+            if (action === "status") return JSON.stringify({installed: false, role: "standalone server", hostname: "nas"});
+            if (action === "health") return JSON.stringify({configured: false});
+            throw new Error(`Unexpected directory setup action: ${action}`);
+        }
         if (a1 === "write-file") return JSON.stringify({saved: "file"});
         if (a1 === "make-home") return JSON.stringify({made: a2});
         if (a1 === "migrate") return JSON.stringify({done: []});
