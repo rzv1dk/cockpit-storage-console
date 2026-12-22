@@ -42,7 +42,7 @@ const NAS = (() => {
     /* The root helper (cockpit-storage-console-runner): settings files, change records and a few checks.
        It ships beside this file and is installed as root when missing or out of date. */
     const RUNNER = "/usr/local/sbin/cockpit-storage-console-runner";
-    const RUNNER_VERSION = 14;
+    const RUNNER_VERSION = 15;
     const helper = async (args, opts = {}) => JSON.parse(await run([RUNNER, ...args], opts));
     let helperReady = null;
     /* The helper is backward compatible: one at least as new as this page is used as it is. After an update, a page

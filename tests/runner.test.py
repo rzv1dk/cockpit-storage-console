@@ -129,4 +129,14 @@ with tempfile.TemporaryDirectory() as folder:
     (root / "srv/data2/link").symlink_to(root / "srv/data1")
     assert helper("make-home", "/srv/data2/link/carol", "root", "/srv/data2/link")[0] == 1, "make-home doesn't follow a link either"
     assert 'os.path.realpath(sys.argv[0]) == RUNNER else os.environ.get("COCKPIT_STORAGE_CONSOLE_TEST_ROOT"' in runner.read_text()
+# The server's network name comes from Samba, or from the hostname when Samba doesn't answer: never an empty name.
+import importlib.machinery  # noqa: E402
+import sys  # noqa: E402
+sys.dont_write_bytecode = True
+module = importlib.machinery.SourceFileLoader("storage_runner", str(Path(__file__).resolve().parents[1] / "src/cockpit-storage-console-runner")).load_module()
+module.testparm = lambda name, section=None: "NAS1"
+assert module.server_name() == "NAS1"
+module.testparm = lambda name, section=None: ""
+module.socket.gethostname = lambda: "files.lab.example.test"
+assert module.server_name() == "FILES"
 print("Storage Console helper: move from /etc/storage-console, settings files, change records, path and command checks, allowed programs, managed files and home folders tests passed.")
