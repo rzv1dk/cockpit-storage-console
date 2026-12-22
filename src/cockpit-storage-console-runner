@@ -2,7 +2,7 @@
 # cockpit-storage-console-runner: Storage Console's root helper. Keeps its settings files and change
 # records, and answers the few checks the page used to make with a shell. Installed by the page (and
 # by the installers) as /usr/local/sbin/cockpit-storage-console-runner; changes here are overwritten.
-# version: 14
+# version: 15
 """Commands (JSON on standard output, errors on standard error with exit status 1):
   version | about | migrate
   record                 a change record, as JSON on standard input: {"action", "details", "status", "error"}
@@ -58,7 +58,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = 14
+VERSION = 15
 RUNNER = "/usr/local/sbin/cockpit-storage-console-runner"
 PREFIX = "" if os.path.realpath(sys.argv[0]) == RUNNER else os.environ.get("COCKPIT_STORAGE_CONSOLE_TEST_ROOT", "")
 P = lambda path: Path(PREFIX + path)  # noqa: E731
@@ -584,6 +584,11 @@ def testparm(name, section=None):
     if section:
         argv.append(f"--section-name={section}")
     return ad_command(argv, check=False).stdout.strip()
+
+
+def server_name():
+    """This server's name on the network as Samba has it, or the hostname when Samba doesn't say."""
+    return testparm("netbios name") or socket.gethostname().split(".")[0].upper()
 
 
 def domain_names(request):
@@ -1589,7 +1594,7 @@ def make_domain_home(db, username, settings):
     finally:
         os.close(pfd)
     if settings["homeShare"]:
-        host = testparm("netbios name")  # the name clients reach this server's shares by; the hostname can differ
+        host = server_name()  # the name clients reach this server's shares by; the hostname can differ
         rows = db.search(base=db.domain_dn(), scope=ldb.SCOPE_SUBTREE, expression=f"(sAMAccountName={ldb.binary_encode(username)})", attrs=["homeDirectory"])
         set_attributes(db, rows[0].dn, {"homeDirectory": f"\\\\{host}\\{settings['homeShare']}\\{username}",
                                         "homeDrive": settings["homeDrive"]}, rows[0])
@@ -2046,7 +2051,7 @@ def clock_offset(address):
 def directory_sync(db, action, request):
     """See and repair replication between this controller and the others."""
     known = controllers(db)
-    me = next((c["name"] for c in known if c["self"]), testparm("netbios name"))
+    me = next((c["name"] for c in known if c["self"]), server_name())
     status = replication_status()
     if action == "sync-status":
         peers = []
