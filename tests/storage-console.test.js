@@ -93,7 +93,7 @@ const cockpit = {
             }
             if (argv[1] === "make-home") { calls.push(["make-home", ...argv.slice(2)]); return Promise.resolve(JSON.stringify({ made: argv[2] })); }
             if (argv[1] === "share-folder") { calls.push(["share-folder", ...argv.slice(2)]); return Promise.resolve(JSON.stringify({ folder: argv[2] })); }
-            const answers = { version: { version: 13 }, migrate: { done: [] }, record: { id: "x" }, "path-exists": { exists: false },
+            const answers = { version: { version: 14 }, migrate: { done: [] }, record: { id: "x" }, "path-exists": { exists: false },
                 "has-command": { found: true }, "write-setting": { saved: argv[2] } };
             if (answers[argv[1]]) {
                 const p = Promise.resolve(JSON.stringify(answers[argv[1]]));

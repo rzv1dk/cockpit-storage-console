@@ -247,6 +247,9 @@ assert len(backups) == 2, backups
 call("directory-dc", {"action": "delete-backup", "name": backups[-1]["name"]})
 call_refused("directory-dc", {"action": "delete-backup", "name": "../etc/passwd"}, "Choose a backup")
 call_refused("directory-dc", {"action": "restore", "name": backups[0]["name"], "confirm": "wrong"}, "Type the domain name")
+# This controller knows itself by its name in the domain, whatever the server's hostname is (CI's differs).
+own = subprocess.run(["testparm", "-s", "--parameter-name=netbios name"], capture_output=True, text=True).stdout.strip()
+assert [c["name"].casefold() for c in call("directory-dc", {"action": "controllers"})["controllers"] if c["self"]] == [own.casefold()]
 call_refused("directory-dc", {"action": "remove-domain", "confirm": "wrong"}, "Type the domain name")
 call_refused("directory-dc", {"action": "demote", "adminPassword": PASSWORD}, "only controller")
 if running:
@@ -254,7 +257,7 @@ if running:
     assert os.path.isdir(home) and oct(os.stat(home).st_mode)[-3:] == "700", home
     call("directory-dc", {"action": "settings", "settings": {"homeShare": "homes"}})
     ok({"action": "make-home", "name": "sctest-carol"})
-    assert listing()[0]["sctest-carol"]["homeDirectory"].endswith("\\homes\\sctest-carol")
+    assert listing()[0]["sctest-carol"]["homeDirectory"].casefold() == f"\\\\{own}\\homes\\sctest-carol".casefold()
 call("directory-dc", {"action": "settings", "settings": {"backupFolder": "", "homeBase": "", "homeShare": ""}})
 
 # DNS, controllers, checks (with the domain controller running).

@@ -2,7 +2,7 @@
 # cockpit-storage-console-runner: Storage Console's root helper. Keeps its settings files and change
 # records, and answers the few checks the page used to make with a shell. Installed by the page (and
 # by the installers) as /usr/local/sbin/cockpit-storage-console-runner; changes here are overwritten.
-# version: 13
+# version: 14
 """Commands (JSON on standard output, errors on standard error with exit status 1):
   version | about | migrate
   record                 a change record, as JSON on standard input: {"action", "details", "status", "error"}
@@ -58,7 +58,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = 13
+VERSION = 14
 RUNNER = "/usr/local/sbin/cockpit-storage-console-runner"
 PREFIX = "" if os.path.realpath(sys.argv[0]) == RUNNER else os.environ.get("COCKPIT_STORAGE_CONSOLE_TEST_ROOT", "")
 P = lambda path: Path(PREFIX + path)  # noqa: E731
@@ -1589,7 +1589,7 @@ def make_domain_home(db, username, settings):
     finally:
         os.close(pfd)
     if settings["homeShare"]:
-        host = socket.gethostname().split(".")[0]
+        host = testparm("netbios name")  # the name clients reach this server's shares by; the hostname can differ
         rows = db.search(base=db.domain_dn(), scope=ldb.SCOPE_SUBTREE, expression=f"(sAMAccountName={ldb.binary_encode(username)})", attrs=["homeDirectory"])
         set_attributes(db, rows[0].dn, {"homeDirectory": f"\\\\{host}\\{settings['homeShare']}\\{username}",
                                         "homeDrive": settings["homeDrive"]}, rows[0])
@@ -1882,12 +1882,14 @@ def controllers(db):
                         attrs=["dNSHostName", "name", "serverReference"])
     settings = {str(row.dn.parent()).casefold(): str(uuid.UUID(bytes_le=bytes(row["objectGUID"][0])))
                 for row in db.search(base=f"CN=Sites,{config}", scope=ldb.SCOPE_SUBTREE, expression="(objectClass=nTDSDSA)", attrs=["objectGUID"])}
-    me = socket.gethostname().split(".")[0].casefold()
+    # This controller as its own database names it. The hostname can differ: a restored controller always gets a new
+    # name, and smb.conf can set another netbios name.
+    me = str(db.get_serverName()).casefold()
     out = []
     for server in servers:
         site = str(server.dn).split(",")[2].removeprefix("CN=")
         out.append({"name": first(server, "name"), "dns": first(server, "dNSHostName"), "site": site,
-                    "self": first(server, "name").casefold() == me, "guid": settings.get(str(server.dn).casefold(), "")})
+                    "self": str(server.dn).casefold() == me, "guid": settings.get(str(server.dn).casefold(), "")})
     return sorted(out, key=lambda c: (not c["self"], c["name"].casefold()))
 
 
@@ -2044,7 +2046,7 @@ def clock_offset(address):
 def directory_sync(db, action, request):
     """See and repair replication between this controller and the others."""
     known = controllers(db)
-    me = next((c["name"] for c in known if c["self"]), socket.gethostname().split(".")[0])
+    me = next((c["name"] for c in known if c["self"]), testparm("netbios name"))
     status = replication_status()
     if action == "sync-status":
         peers = []
@@ -2112,9 +2114,11 @@ def directory_sync(db, action, request):
         for c in missing_aliases(known):
             ad_command(["samba-tool", "dns", "add", "127.0.0.1", zone, c["guid"], "CNAME", c["dns"], "-P"])
             added.append(c["name"])
-        # A record that's already there is reported as a failure; only other errors are.
+        # A record that's already there is reported as a failure, and so is falling back to samba-tool, which is what
+        # was asked for; only other errors count.
         errors = [line for line in (result.stdout + result.stderr).splitlines()
-                  if re.search(r"ERROR|Failed (?!update of)", line) and "ALREADY_EXISTS" not in line]
+                  if re.search(r"ERROR|Failed (?!update of)", line) and "ALREADY_EXISTS" not in line
+                  and "falling back to samba-tool" not in line]
         if errors:
             fail("\n".join(errors)[-1500:])
         return {"ok": True, "aliases": added}

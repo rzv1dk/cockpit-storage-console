@@ -62,8 +62,10 @@ for user in ("screpl-from-peer", "screpl-from-here"):
 realm = call("directory-dns", {"action": "zones"})["realm"]
 subprocess.run(["samba-tool", "dns", "delete", "127.0.0.1", realm, name.lower(), "A", "127.0.0.2", "-P"], capture_output=True)
 assert not call("directory-dc", {"action": "sync-status"})["peers"][0]["resolves"]
-# Nothing replicates while it doesn't resolve, and the error says what to do.
-refused("directory-dc", {"action": "replicate", "peer": name}, "can't find the other one in DNS")
+# While it doesn't resolve, a new connection can't be made and the error says what to do. Samba can still replicate over
+# a connection it opened before the record went, so success is fine too; any other error isn't.
+rc, err = call("directory-dc", {"action": "replicate", "peer": name}, expect_ok=False)
+assert rc == 0 or "can't find the other one in DNS" in err, f"replicate without a DNS record: {rc} {err}"
 # Add its address here (the page's Add its address); then Replicate now works, pulling directly when the server
 # itself can't find its partner through the replication alias.
 call("directory-dns", {"action": "add-record", "zone": realm, "name": name.lower(), "type": "A", "data": "127.0.0.2"})

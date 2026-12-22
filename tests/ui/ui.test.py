@@ -78,7 +78,7 @@ window.baseStub = (argv, input) => {
     if (cmd === "curl") return argv[argv.length - 1].includes("api.github.com") ? JSON.stringify({tag_name: "v0.1.0"}) : "9.9.9\n";
     if (cmd === "test" && a2 === "/usr/local/sbin/cockpit-plugins-update") return "";
     if (cmd === "/usr/local/sbin/cockpit-storage-console-runner") {
-        if (a1 === "version") return JSON.stringify({version: window.stubHelperVersion || 13});
+        if (a1 === "version") return JSON.stringify({version: window.stubHelperVersion || 14});
         if (a1 === "role") return JSON.stringify({role: window.stubDC ? "active directory domain controller" : "standalone server"});
         if (a1 === "directory-setup") {
             const action = JSON.parse(input).action;
