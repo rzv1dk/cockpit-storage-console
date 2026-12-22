@@ -2114,9 +2114,11 @@ def directory_sync(db, action, request):
         for c in missing_aliases(known):
             ad_command(["samba-tool", "dns", "add", "127.0.0.1", zone, c["guid"], "CNAME", c["dns"], "-P"])
             added.append(c["name"])
-        # A record that's already there is reported as a failure; only other errors are.
+        # A record that's already there is reported as a failure, and so is falling back to samba-tool, which is what
+        # was asked for; only other errors count.
         errors = [line for line in (result.stdout + result.stderr).splitlines()
-                  if re.search(r"ERROR|Failed (?!update of)", line) and "ALREADY_EXISTS" not in line]
+                  if re.search(r"ERROR|Failed (?!update of)", line) and "ALREADY_EXISTS" not in line
+                  and "falling back to samba-tool" not in line]
         if errors:
             fail("\n".join(errors)[-1500:])
         return {"ok": True, "aliases": added}
