@@ -5,6 +5,25 @@
 
 const ACCESS_LABEL = { none: "No access", ro: "Read only", rw: "Read/Write", deny: "Deny" };
 
+const quotaFor = path => S.quotas?.folders?.[path];
+
+/* A quota as text for the field, in the largest unit that keeps it short. */
+function quotaText(bytes) {
+    if (!bytes) return "";
+    const power = bytes >= 1024 ** 4 ? 4 : bytes >= 1024 ** 3 ? 3 : 2;
+    return `${Number((bytes / 1024 ** power).toFixed(2))}${"  MGT"[power]}`;
+}
+
+function quotaField(m, share) {
+    const q = share && quotaFor(share.path);
+    const note = !share ? "Save the folder first, then edit it to set a quota."
+        : S.err.quotas || S.quotas?.error || (S.quotas?.mode === "off" ? "ZFS quotas aren't set up. See Settings, ZFS quotas."
+            : !q ? "Quota information needs administrative access." : q.reason);
+    if (note) return field("Quota", helpText(note));
+    return field("Quota", textIn(m, "quota", { placeholder: "e.g. 2T (empty = no limit)", spellcheck: "false" }),
+        helpText(`A hard limit set by ZFS on ${q.dataset}. ${fmtBytes(q.used)} used now.`));
+}
+
 function exportFor(path) {
     return S.nfs?.exports.find(e => e.path === path.replace(/\/+$/, ""));
 }
@@ -103,6 +122,7 @@ PAGES.shares = () => {
                             s.guest ? badge("Guest", "warn") : null,
                             s.recycle ? badge("Recycle bin", "info") : null,
                             s.timeMachine ? badge("Time Machine", "info") : null,
+                            quotaFor(s.path)?.quota ? badge(`Quota ${fmtBytes(quotaFor(s.path).quota)}`, "info") : null,
                             exportFor(s.path) ? badge("NFS", "ok") : null,
                             editable ? null : badge("smb.conf"))),
                         h("td", { class: "act" }, [
@@ -407,6 +427,8 @@ async function shareModal(s, startTab) {
     const origExport = !isNew ? exportFor(s.path) : null;
     m.nfs = structuredClone(origExport?.rules || []);
     const origNfs = JSON.stringify(m.nfs);
+    m.quota = quotaText(!isNew && quotaFor(s.path)?.quota);
+    const origQuota = m.quota;
     let pathTouched = !isNew;
 
     const tabs = [
@@ -422,6 +444,7 @@ async function shareModal(s, startTab) {
                     },
                 }), isNew ? helpText("The name people see on the network. Can't be changed later.") : null),
                 field("Description", textIn(m, "comment")),
+                quotaField(m, isNew ? null : s),
                 isNew && !S.shares?.registryEnabled ? helpText("Creating this share enables registry shares and restarts the running Samba service. Existing registry shares may also become active.") : null,
                 field("Path", h("div", { class: "pathrow" },
                     textIn(m, "path", { spellcheck: "false", "data-fk": "sharepath", onedit: () => { pathTouched = true } }),
@@ -452,7 +475,8 @@ async function shareModal(s, startTab) {
                 field("Recycle bin", checkIn(m, "recycle", "Keep deleted files in .recycle instead of deleting them")),
                 field("Time Machine", checkIn(m, "timeMachine", "Use as a Time Machine backup destination for Macs", redraw),
                     m.timeMachine ? helpText("Also adds macOS compatibility (catia, fruit, streams_xattr).") : null),
-                m.timeMachine ? field("Backup size limit", textIn(m, "tmMaxSize", { placeholder: "e.g. 2T (empty = no limit)" })) : null),
+                m.timeMachine ? field("Time Machine size limit", textIn(m, "tmMaxSize", { placeholder: "e.g. 2T (empty = no limit)" }),
+                    helpText("Only limits the size Macs see for their backups. For a hard limit, use Quota on the General tab.")) : null),
         },
         { id: "nfs", label: "NFS", render: redraw => nfsRules(m, redraw) },
     ];
@@ -463,6 +487,12 @@ async function shareModal(s, startTab) {
         saveLabel: isNew ? "Create" : "Save",
         onSave: async () => {
             const perms = m.perms;
+            // Checked before anything is saved, so a mistyped size changes nothing.
+            const quotaChanged = m.quota.trim() !== origQuota;
+            if (quotaChanged) {
+                NAS.parseSize(m.quota);
+                if (NAS.normPath(m.path) !== NAS.normPath(s.path)) throw new Error("Save the new path first, then set its quota.");
+            }
             await NAS.saveShare({ ...m, perms }, isNew, isNew ? folder : null);
             const nfsChanged = JSON.stringify(m.nfs) !== origNfs || (origExport && NAS.normPath(m.path) !== origExport.path);
             if (S.nfs && nfsChanged) {
@@ -472,6 +502,12 @@ async function shareModal(s, startTab) {
                 try { await NAS.saveNfs(list) } catch (e) {
                     await load("shares", "nfs");
                     throw new Error(`Folder saved, but NFS failed: ${e.message}`);
+                }
+            }
+            if (quotaChanged) {
+                try { await NAS.setQuota(s.path, m.quota) } catch (e) {
+                    await load("shares", "nfs");
+                    throw new Error(`Folder saved, but the quota failed: ${e.message}`);
                 }
             }
             toast(isNew ? `Shared folder ${m.name} created` : `Shared folder ${s.name} saved`);

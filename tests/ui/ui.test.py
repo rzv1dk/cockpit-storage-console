@@ -78,7 +78,7 @@ window.baseStub = (argv, input) => {
     if (cmd === "curl") return argv[argv.length - 1].includes("api.github.com") ? JSON.stringify({tag_name: "v0.1.0"}) : "9.9.9\n";
     if (cmd === "test" && a2 === "/usr/local/sbin/cockpit-plugins-update") return "";
     if (cmd === "/usr/local/sbin/cockpit-storage-console-runner") {
-        if (a1 === "version") return JSON.stringify({version: window.stubHelperVersion || 15});
+        if (a1 === "version") return JSON.stringify({version: window.stubHelperVersion || 16});
         if (a1 === "role") return JSON.stringify({role: window.stubDC ? "active directory domain controller" : "standalone server"});
         if (a1 === "directory-setup") {
             const action = JSON.parse(input).action;
@@ -123,6 +123,10 @@ window.baseStub = (argv, input) => {
             if (request.action === "profile") return JSON.stringify({givenName: "Ada", sn: "Lab", displayName: "Ada Lab", mail: "", description: ""});
             return JSON.stringify({ok: true});
         }
+        if (a1 === "quota-status") return JSON.stringify({mode: "host", folder: "/srv/host-quota", host: "pve", error: "",
+            folders: Object.fromEntries(JSON.parse(input).paths.map((p, i) => [p, i ? {reason: "This folder isn't its own ZFS dataset, so it can't have a quota."}
+                : {dataset: "tank/shares/one", quota: 2 * 1024 ** 4, used: 1024 ** 3, available: 1024 ** 4}]))});
+        if (a1 === "quota-set") { (window.quotasSet = window.quotasSet || []).push(JSON.parse(input)); return JSON.stringify({}); }
         if (a1 === "write-file") return JSON.stringify({saved: "file"});
         if (a1 === "make-home") return JSON.stringify({made: a2});
         if (a1 === "migrate") return JSON.stringify({done: []});
@@ -221,6 +225,18 @@ def run(page, base, chassis):
             assert written[0] == "data-mounts" and "/srv/backup disk | ext4" in written[1] and "/srv/data2 | zfs" in written[1], written
         if name == "shares":
             page.wait_for_selector("text=Media", timeout=10000)
+            # The folder's ZFS quota shows in the list and is changed from its Edit dialog.
+            page.wait_for_selector(".tags >> text=Quota 2.0 TB", timeout=10000)
+            shots(page, "shares", ".tags >> text=Quota 2.0 TB")
+            page.click("tr:has-text('Media') >> button:has-text('Edit')")
+            quota = page.locator(".modal label.lbl:text-is('Quota') + .ctl input")
+            assert quota.input_value() == "2T"
+            if os.environ.get("UI_SHOTS"):
+                page.screenshot(path=os.environ["UI_SHOTS"] + "/storage-quota-dialog.png")
+            quota.fill("3 TiB")
+            page.click(".modal-foot >> button:has-text('Save')")
+            page.wait_for_selector(".modal", state="detached", timeout=10000)
+            assert page.evaluate("window.quotasSet") == [{"path": "/srv/data2/Media", "bytes": 3 * 1024 ** 4}]
         bad = page.locator(".banner.bad").all_inner_texts()
         assert not bad, f"{name}: error banner {bad}"
         EXECUTED.extend(page.evaluate("window.execCommands"))

@@ -42,7 +42,7 @@ const NAS = (() => {
     /* The root helper (cockpit-storage-console-runner): settings files, change records and a few checks.
        It ships beside this file and is installed as root when missing or out of date. */
     const RUNNER = "/usr/local/sbin/cockpit-storage-console-runner";
-    const RUNNER_VERSION = 15;
+    const RUNNER_VERSION = 16;
     const helper = async (args, opts = {}) => JSON.parse(await run([RUNNER, ...args], opts));
     let helperReady = null;
     /* The helper is backward compatible: one at least as new as this page is used as it is. After an update, a page
@@ -1416,6 +1416,38 @@ const NAS = (() => {
         if (data.version !== 1 || !Array.isArray(data.pools)) throw new Error("Host health feed has an unsupported format.");
         return data;
     }
+    /* ZFS quotas: the helper sets them directly where this server has ZFS, otherwise through the host's quota service. */
+    const QUOTA_FOLDER_FILE = `${ETC}/quota-folder.conf`;
+    async function quotaFolder() {
+        const line = ((await readFile(QUOTA_FOLDER_FILE, false)) || "").split("\n")
+            .map(l => l.trim()).find(l => l && !l.startsWith("#"));
+        return line || "";
+    }
+    async function saveQuotaFolder(path) {
+        path = (path || "").trim().replace(/\/+$/, "");
+        if (path && (!path.startsWith("/") || /[\x00-\x1f]/.test(path) || path.split("/").some(p => p === "." || p === "..")))
+            fail("Enter the absolute path of the folder shared with the host, or leave it empty.");
+        await ensureHelper();
+        await run([RUNNER, "write-setting", "quota-folder"], { input: `# Storage Console ZFS quota folder, shared with the host\n${path}\n` });
+    }
+    async function loadQuotas(paths) {
+        await ensureHelper();
+        return helper(["quota-status"], { input: JSON.stringify({ paths: [...new Set(paths)].slice(0, 500) }) });
+    }
+    /* "2T", "500 GB" or "1.5TiB" in bytes (binary units, as ZFS counts them); empty is 0, no limit. */
+    function parseSize(text) {
+        text = String(text || "").trim();
+        if (!text) return 0;
+        const match = /^(\d+(?:\.\d+)?)\s*([MGTP])(?:i?B)?$/i.exec(text);
+        const bytes = match ? Math.round(Number(match[1]) * 1024 ** (" MGTP".indexOf(match[2].toUpperCase()) + 1)) : 0;
+        if (!bytes || bytes > 2 ** 60) fail("Enter a size such as 500G or 2T, or leave it empty for no limit.");
+        return bytes;
+    }
+    async function setQuota(path, size) {
+        const bytes = parseSize(size);
+        await ensureHelper();
+        await helper(["quota-set"], { input: JSON.stringify({ path, bytes }) });
+    }
     async function loadChassis() {
         const yaml = await readFile(`${ETC}/chassis.yaml`);
         if (yaml !== null) {
@@ -1779,7 +1811,8 @@ const NAS = (() => {
         serviceAction: (a, b) => `${typeof b === "string" ? b : "changed"} ${who(a) || "a service"}`, installService: a => `installed ${who(a) || "a service"}`,
         saveBinding: a => `changed where ${who(a) || "a service"} listens`, saveSmbProtocol: () => "changed the SMB protocol versions",
         saveSmbSigning: () => "changed SMB signing", saveHealthFeed: () => "set the host health report file",
-        saveDataMounts: () => "changed the expected data mounts", installDependency: a => `installed ${who(a) || "a package"}`,
+        saveDataMounts: () => "changed the expected data mounts", saveQuotaFolder: () => "set the ZFS quota folder",
+        setQuota: (path, size) => String(size || "").trim() ? `set a ${String(size).trim()} quota on ${path}` : `removed the quota on ${path}`, installDependency: a => `installed ${who(a) || "a package"}`,
         importUsers: () => "imported users",
         createDirectoryUser: a => `created domain user ${who(a)}`, updateDirectoryUser: a => `changed domain user ${who(a)}`,
         setDirectoryPassword: a => `set the domain password of ${who(a)}`, deleteDirectoryUser: a => `deleted domain user ${who(a)}`,
@@ -1824,7 +1857,7 @@ const NAS = (() => {
             throw e;
         }
     };
-    const RECORDED = { createUser, updateUser, deleteUser, setLinuxPassword, setSambaPassword, setSambaEnabled, createGroup, setGroupMembers, deleteGroup, saveShare, deleteShare, saveNfs, switchNfs, serviceAction, installService, saveBinding, saveSmbProtocol, saveSmbSigning, saveHealthFeed, saveDataMounts, installDependency, importUsers,
+    const RECORDED = { createUser, updateUser, deleteUser, setLinuxPassword, setSambaPassword, setSambaEnabled, createGroup, setGroupMembers, deleteGroup, saveShare, deleteShare, saveNfs, switchNfs, serviceAction, installService, saveBinding, saveSmbProtocol, saveSmbSigning, saveHealthFeed, saveDataMounts, saveQuotaFolder, setQuota, installDependency, importUsers,
         createDirectoryUser, updateDirectoryUser, setDirectoryPassword, deleteDirectoryUser, createDirectoryGroup, setDirectoryGroupMembers,
         deleteDirectoryGroup, importDirectoryUsers, installDirectory, uninstallDirectory, provisionDirectory,
         unlockDirectoryUser, makeDirectoryHome, createOu, updateOu, deleteOu, moveDirectoryObject, updateDirectoryGroup, createComputer,
@@ -1841,7 +1874,7 @@ const NAS = (() => {
         loadNfs, saveNfs, switchNfs, parseExports, nfsEnvironment,
         loadServices, serviceAction, installService, loadBindings, loadBindingTargets, saveBinding, validateBindingEntries,
         SMB_PROTOCOLS, loadSmbProtocol, saveSmbProtocol, saveSmbSigning,
-        listDirs, loadHostHealth, healthFeedPath, saveHealthFeed, homeBases, loadChassis, folderPermissions, loadDataMounts, saveDataMounts,
+        listDirs, loadQuotas, parseSize, quotaFolder, loadHostHealth, healthFeedPath, saveHealthFeed, homeBases, loadChassis, folderPermissions, loadDataMounts, saveDataMounts,
         loadDependencies, installDependency, latestGithubRelease, compareRelease, updateScheduleStatus, saveUpdateSchedule,
         exportUsers, exportShares, validateUserImport, previewUserImport, importUsers,
         ensureHelper, recordChange, changes, change, about, directoryDns, directoryGpo, directoryDc, listMountPoints,

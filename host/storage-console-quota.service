@@ -1,0 +1,14 @@
+[Unit]
+Description=Set ZFS quotas for Storage Console
+After=zfs.target
+
+[Service]
+ExecStart=/usr/local/sbin/storage-console-quota
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
