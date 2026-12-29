@@ -34,6 +34,7 @@ jobs:
           for f in src/*.js; do node --check "$f"; done
           python3 -m json.tool src/manifest.json > /dev/null
           python3 -c 'compile(open("host/storage-console-health").read(), "host/storage-console-health", "exec")'
+          python3 -c 'compile(open("host/storage-console-quota").read(), "host/storage-console-quota", "exec")'
           sh -n install.sh
           bash -n scripts/deploy.sh
           shellcheck install.sh scripts/deploy.sh
@@ -44,6 +45,7 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then [[ "$GITHUB_REF_NAME" == "v$version" ]]; fi
           python3 tests/runner.test.py
           python3 tests/logs.test.py
+          python3 tests/quota.test.py
 
       - name: Active Directory against real Samba domain controllers
         run: |

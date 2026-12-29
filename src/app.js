@@ -1,7 +1,7 @@
 /* Storage Console – UI. Plain DOM; user data only ever goes into text nodes. */
 "use strict";
 
-const STORAGE_CONSOLE_VERSION = "0.9.7";
+const STORAGE_CONSOLE_VERSION = "0.10.0";
 
 /* ---------------- tiny DOM helpers ---------------- */
 
@@ -149,6 +149,7 @@ const S = {
     ids: null, shares: null, nfs: null, services: null, bindings: null, health: null, mounts: null, deps: null, err: {},
     updateSchedule: null,
     smbProtocol: null,
+    quotas: null,
     chassis: null,
     chassisSelection: null,
     sel: { users: new Set(), groups: new Set(), shares: new Set() },
@@ -172,6 +173,7 @@ async function load(...what) {
     await Promise.all(what.map(async k => {
         try { S[k] = await fns[k](); delete S.err[k] } catch (e) { S.err[k] = e.message; S[k] = S[k] || null }
     }));
+    if (what.includes("shares") || what.includes("quotas")) await loadShareQuotas();
     if (what.includes("ids") && ["overview", "users", "groups", "settings", ...DIRECTORY_PAGES].includes(S.page)) {
         await Promise.all([loadDirectory(), S.page === "overview" ? loadDirectoryHealth() : null]);
     }
@@ -179,6 +181,14 @@ async function load(...what) {
 }
 
 const DIRECTORY_PAGES = ["domain", "ous", "computers", "dns", "policies"];
+
+/* ZFS quotas of the shared folders, once the shares are known. Reading them needs the root helper. */
+async function loadShareQuotas() {
+    delete S.err.quotas;
+    if (S.admin !== true || !S.shares) { S.quotas = null; return }
+    try { S.quotas = await NAS.loadQuotas(S.shares.shares.map(s => s.path).filter(Boolean)) }
+    catch (e) { S.quotas = null; S.err.quotas = e.message }
+}
 
 async function loadDirectoryHealth() {
     if (S.admin !== true) {

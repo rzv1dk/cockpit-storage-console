@@ -2,13 +2,16 @@
 # cockpit-storage-console-runner: Storage Console's root helper. Keeps its settings files and change
 # records, and answers the few checks the page used to make with a shell. Installed by the page (and
 # by the installers) as /usr/local/sbin/cockpit-storage-console-runner; changes here are overwritten.
-# version: 15
+# version: 16
 """Commands (JSON on standard output, errors on standard error with exit status 1):
   version | about | migrate
   record                 a change record, as JSON on standard input: {"action", "details", "status", "error"}
   logs HOURS | log ID    change records
-  read-setting NAME      one of Storage Console's settings files (data-mounts, health-feed, chassis-yaml, chassis-json)
+  read-setting NAME      one of Storage Console's settings files (data-mounts, health-feed, quota-folder, chassis-yaml,
+                         chassis-json)
   write-setting NAME     the new contents on standard input
+  quota-status           ZFS quotas of folders; {"paths": [...]} as JSON on standard input
+  quota-set              set or remove a folder's ZFS quota; {"path", "bytes"} (0 removes) as JSON on standard input
   path-exists PATH       whether a path exists (a file, folder or link), for checking a new home folder
   has-command NAME       whether a command is installed (run without administrative access too)
   exec                   run one allowed program, as JSON on standard input: {"argv", "input", "environ"}; its output,
@@ -58,12 +61,12 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = 15
+VERSION = 16
 RUNNER = "/usr/local/sbin/cockpit-storage-console-runner"
 PREFIX = "" if os.path.realpath(sys.argv[0]) == RUNNER else os.environ.get("COCKPIT_STORAGE_CONSOLE_TEST_ROOT", "")
 P = lambda path: Path(PREFIX + path)  # noqa: E731
 ETC, LOGS, OLD_ETC = P("/etc/cockpit-storage-console"), P("/var/log/cockpit-storage-console"), P("/etc/storage-console")
-SETTINGS = {"data-mounts": "data-mounts.conf", "health-feed": "health-feed.conf", "chassis-yaml": "chassis.yaml", "chassis-json": "chassis.json"}
+SETTINGS = {"data-mounts": "data-mounts.conf", "health-feed": "health-feed.conf", "quota-folder": "quota-folder.conf", "chassis-yaml": "chassis.yaml", "chassis-json": "chassis.json"}
 RUN_ID = re.compile(r"\d{8}T\d{6}Z-[0-9a-f]{8}")
 COMMAND = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}")
 
@@ -247,6 +250,157 @@ def migrate():
         done.append(f"{OLD_ETC} moved to {ETC}")
         record("moved settings to /etc/cockpit-storage-console", "\n".join(done))
     return {"done": done}
+
+
+# ---------- ZFS quotas (refquota) on folders that are their own dataset ----------
+# A server with ZFS of its own sets them directly. In a container, the host's storage-console-quota service sets them,
+# asked through a folder it shares with the container (the quota-folder setting).
+DATASET = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]*(?:/[A-Za-z0-9_.:-][A-Za-z0-9_.: -]*)*")
+QUOTA_MIN, QUOTA_MAX = 1024 ** 2, 2 ** 60
+NOT_A_DATASET = "This folder isn't its own ZFS dataset, so it can't have a quota."
+HOST_STALE, HOST_WAIT = 180, 30
+
+
+def mount_text(value):
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), value)
+
+
+def mounted_dataset(path):
+    """The ZFS dataset mounted at exactly this folder, or None (a folder inside a dataset has no quota of its own)."""
+    if not isinstance(path, str) or not path.startswith("/") or "\0" in path:
+        fail("Give an absolute path.")
+    real, found = os.path.realpath(path), None
+    for line in P("/proc/self/mountinfo").read_text(errors="replace").splitlines():
+        left, _, right = line.partition(" - ")
+        fields, rest = left.split(), right.split()
+        if len(fields) >= 5 and len(rest) >= 2 and mount_text(fields[4]) == real:  # the last mount there wins
+            found = (rest[0], mount_text(fields[3]), mount_text(rest[1]))
+    if not found or found[0] != "zfs" or found[1] != "/" or not DATASET.fullmatch(found[2]):
+        return None
+    return found[2]
+
+
+def zfs_program():
+    if PREFIX:
+        return PREFIX + "/usr/sbin/zfs" if os.path.exists(PREFIX + "/usr/sbin/zfs") else None
+    return shutil.which("zfs", path=SAFE_PATH)
+
+
+def zfs(*args):
+    done = subprocess.run([zfs_program(), *args], capture_output=True, text=True, timeout=30,
+                          env={"PATH": SAFE_PATH, "LC_ALL": "C.UTF-8", **({"TEST_ROOT": PREFIX} if PREFIX else {})})
+    if done.returncode:
+        fail(done.stderr.strip()[:500] or "zfs failed.")
+    return done.stdout
+
+
+def quota_folder():
+    lines = read_setting("quota-folder")["text"].splitlines()
+    return next((line.strip() for line in lines if line.strip() and not line.startswith("#")), "")
+
+
+def quota_mode():
+    if quota_folder():
+        return "host"
+    return "local" if zfs_program() and P("/dev/zfs").exists() else "off"
+
+
+def read_shared(name):
+    """A JSON file the host service wrote in the shared folder, or None."""
+    try:
+        with open(P(quota_folder()) / name, "rb") as source:
+            value = json.loads(source.read(1024 * 1024))
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def host_report():
+    report = read_shared("quotas.json")
+    if not report or report.get("version") != 1 or not isinstance(report.get("datasets"), dict):
+        fail("The host's quota service hasn't reported in the quota folder. Check that it is running and the folder is shared.")
+    if abs(time.time() - float(report.get("updated") or 0)) > HOST_STALE:
+        fail("The host's quota service has stopped reporting.")
+    return report
+
+
+def quota_status(request):
+    paths = request.get("paths") if isinstance(request, dict) else None
+    if not isinstance(paths, list) or len(paths) > 500:
+        fail("Invalid request.")
+    mode = quota_mode()
+    result = {"mode": mode, "folder": quota_folder(), "host": "", "error": "", "folders": {}}
+    report = None
+    if mode == "host":
+        try:
+            report = host_report()
+            result["host"] = str(report.get("host", ""))[:100]
+        except ValueError as error:
+            result["error"] = str(error)
+    if mode == "off" or result["error"]:
+        return result
+    for path in paths:
+        name = mounted_dataset(path)
+        if not name:
+            result["folders"][path] = {"reason": NOT_A_DATASET}
+            continue
+        if mode == "host":
+            info = report["datasets"].get(name)
+            if not isinstance(info, dict):
+                result["folders"][path] = {"dataset": name, "reason": f"The host doesn't allow quotas on {name}."}
+                continue
+        else:
+            try:
+                parts = zfs("list", "-H", "-p", "-o", "refquota,referenced,available", name).split()
+            except ValueError as error:
+                result["folders"][path] = {"dataset": name, "reason": str(error)}
+                continue
+            info = dict(zip(("quota", "used", "available"), (int(v) if v.isdigit() else 0 for v in parts)))
+        result["folders"][path] = {"dataset": name, **{key: int(info.get(key) or 0) for key in ("quota", "used", "available")}}
+    return result
+
+
+def ask_host(name, size):
+    """Leave a request in the shared folder and wait for the host's answer to it."""
+    folder = P(quota_folder())
+    host_report()  # fail at once when the service isn't there
+    ident = uuid.uuid4().hex
+    request = folder / "request.json"
+    with open(folder / ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # one request at a time
+        temp = folder / f".request.{ident}"
+        temp.write_text(json.dumps({"id": ident, "dataset": name, "quota": size}))
+        temp.replace(request)
+        deadline = time.monotonic() + HOST_WAIT
+        while time.monotonic() < deadline:
+            reply = read_shared("result.json")
+            if reply and reply.get("id") == ident:
+                if reply.get("ok"):
+                    return
+                fail(str(reply.get("error") or "The host refused the quota.")[:500])
+            time.sleep(0.25)
+        request.unlink(missing_ok=True)  # so it isn't applied later, unexpectedly
+    fail("The host's quota service didn't answer, so the quota wasn't changed.")
+
+
+def quota_set(request):
+    need_root()
+    if not isinstance(request, dict):
+        fail("Invalid request.")
+    path, size = request.get("path"), request.get("bytes")
+    if type(size) is not int or not (size == 0 or QUOTA_MIN <= size <= QUOTA_MAX):
+        fail("A quota is at least 1 MB, or empty for no limit.")
+    name = mounted_dataset(path)
+    if not name:
+        fail(NOT_A_DATASET)
+    mode = quota_mode()
+    if mode == "off":
+        fail("ZFS quotas aren't set up. See Settings, ZFS quotas.")
+    if mode == "host":
+        ask_host(name, size)
+    else:
+        zfs("set", f"refquota={size or 'none'}", name)
+    return {"dataset": name, "quota": size}
 
 
 # ---------- Changes to accounts, groups, shares and services: allowed programs only ----------
@@ -2405,6 +2559,10 @@ def main(args):
         return read_setting(args[1])
     if len(args) == 2 and args[0] == "write-setting":
         return write_setting(args[1], sys.stdin.read(65537))
+    if args == ["quota-status"]:
+        return quota_status(json.loads(sys.stdin.read(1024 * 1024) or "{}"))
+    if args == ["quota-set"]:
+        return quota_set(json.loads(sys.stdin.read(65536) or "{}"))
     if len(args) == 2 and args[0] == "path-exists":
         if not args[1].startswith("/") or "\0" in args[1]:
             fail("Give an absolute path.")

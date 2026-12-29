@@ -1,0 +1,9 @@
+# Storage Console ZFS quotas: copy to /etc/storage-console-quota.conf on the ZFS host and edit.
+
+# The folder shared with the container.
+folder = /var/lib/storage-console-quota
+
+# The datasets the container may set a quota on: one dataset, or PARENT/* for everything below PARENT.
+# Nothing is allowed until you add a line.
+# allow = tank/shares/*
+# allow = tank/media

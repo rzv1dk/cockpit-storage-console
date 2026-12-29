@@ -92,6 +92,35 @@ PAGES.logs = () => {
     ];
 };
 
+function quotaPanel() {
+    const q = S.quotas;
+    const state = S.admin !== true ? "Needs administrative access."
+        : S.err.quotas ? S.err.quotas
+        : !q ? "Checking…"
+        : q.mode === "local" ? "This server has ZFS, so quotas are set directly."
+        : q.mode === "off" ? "Not set up. On Proxmox, install the host quota service (see the README), share its folder with this container, then choose that folder here."
+        : q.error || `Set by the quota service on ${q.host || "the host"}, through ${q.folder}.`;
+    return h("div", { class: "panel" },
+        h("div", { class: "panel-title" }, icon("folder"), "ZFS quotas", h("span", { class: "spacer" }),
+            btn("Quota folder…", configureQuotaFolder, { ic: "edit", disabled: S.admin !== true }),
+            btn("Refresh", () => load("quotas"), { ic: "refresh" })),
+        h("div", { class: "panel-body" },
+            h("p", {}, state),
+            h("p", { class: "help" }, "A quota limits a shared folder that is its own ZFS dataset. Set it by editing the folder under Shared Folders.")));
+}
+
+function configureQuotaFolder() {
+    NAS.quotaFolder().then(current => {
+        const form = { path: current };
+        openModal({
+            title: "ZFS quota folder", saveLabel: "Save",
+            render: () => h("div", { class: "form" }, field("Folder", textIn(form, "path", { spellcheck: "false" }),
+                helpText("Where the host's quota folder is mounted on this server. Leave empty if this server has ZFS itself, or to turn quotas off."))),
+            onSave: async () => { await NAS.saveQuotaFolder(form.path); await load("quotas"); },
+        });
+    }, e => toast(e.message, true));
+}
+
 PAGES.settings = () => {
     return [
         pageHead("Settings", "Alerts, data mounts, NAS-container dependencies, and where things are kept."),
@@ -102,6 +131,7 @@ PAGES.settings = () => {
                 h("p", {}, "Updates' notifications can tell you when the host health report shows a pool, disk or SMART problem, with the other plugins' alerts (Updates > Settings > Notifications)."),
                 h("div", { class: "row" }, btn("Open Notifications", () => cockpit.jump("/cockpit-updates/settings"))))),
         dataMountsPanel(),
+        quotaPanel(),
         directorySettingsPanel(),
         h("div", { class: "panel" },
             h("div", { class: "panel-title" }, icon("download"), "NAS-container dependencies",
@@ -118,7 +148,7 @@ PAGES.settings = () => {
             h("div", { class: "panel-body" },
                 h("p", { class: "help" }, "Install buttons require Cockpit administrative access and use the NAS container's apt repositories. Some packages can start services."),
                 h("p", { class: "help" }, "Optional file-sharing services such as NFS, Avahi and WS-Discovery can be installed on the Service Status page. Cockpit, systemd and apt are platform requirements and are not installed here."),
-                h("p", { class: "help" }, "ZFS and SMART checks run on the Proxmox host, not in this container. Host tools and the read-only host collector must be installed or maintained on Proxmox; this page cannot install them."))),
+                h("p", { class: "help" }, "ZFS and SMART checks and ZFS quotas run on the Proxmox host, not in this container. The host tools, collector and quota service must be installed or maintained on Proxmox; this page cannot install them."))),
         updatesPanel(),
     ];
 };

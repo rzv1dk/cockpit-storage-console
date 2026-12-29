@@ -93,7 +93,7 @@ const cockpit = {
             }
             if (argv[1] === "make-home") { calls.push(["make-home", ...argv.slice(2)]); return Promise.resolve(JSON.stringify({ made: argv[2] })); }
             if (argv[1] === "share-folder") { calls.push(["share-folder", ...argv.slice(2)]); return Promise.resolve(JSON.stringify({ folder: argv[2] })); }
-            const answers = { version: { version: 15 }, migrate: { done: [] }, record: { id: "x" }, "path-exists": { exists: false },
+            const answers = { version: { version: 16 }, migrate: { done: [] }, record: { id: "x" }, "path-exists": { exists: false },
                 "has-command": { found: true }, "write-setting": { saved: argv[2] } };
             if (answers[argv[1]]) {
                 const p = Promise.resolve(JSON.stringify(answers[argv[1]]));
@@ -215,6 +215,9 @@ assert.equal(vm.runInContext(`accountTotals({dc: true, users: [1], groups: [1, 2
     assert.ok(calls.some(c => c[0] === "/usr/local/sbin/cockpit-storage-console-runner" && c[1] === "record"), "a change record is written");
     files["/srv/host-report/health.json"] = JSON.stringify({ version: 1, pools: [] });
     assert.strictEqual((await NAS.loadHostHealth()).version, 1);
+    // ZFS quota sizes: binary units; empty removes the quota; anything unclear is refused before anything is saved.
+    assert.deepStrictEqual(["", "500G", "2 TB", "1.5TiB"].map(NAS.parseSize), [0, 500 * 1024 ** 3, 2 * 1024 ** 4, 1.5 * 1024 ** 4]);
+    for (const bad of ["lots", "500", "0G", "-1G", "2T; rm", "999999999P"]) assert.throws(() => NAS.parseSize(bad), /Enter a size/);
     await NAS.saveHealthFeed("");
     assert.strictEqual(await NAS.healthFeedPath(), null);
     assert(calls.some(c => c[0] === "make-home"), "the empty home folder is made by the helper");

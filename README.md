@@ -22,7 +22,7 @@ Storage Console is a [Cockpit](https://cockpit-project.org/) page for running a 
   - **DNS**: the domain's zones and records: add, change and delete A, AAAA, CNAME, MX, TXT, PTR, SRV and NS records; create reverse zones from a network; the domain's own service records are hidden unless asked for.
   - **Policies**: the domain password policy (complexity, length, history, ages, lockout) and group policies: create, rename, link to the whole domain or organisational units (optionally enforced), map network drives for users, back up and delete.
 - **Settings → Active Directory** installs Samba AD and, on a standalone server, sets up a new domain, joins an existing domain as another domain controller, or joins it as a member file server (so domain accounts can use its shares); a member can leave again. The Overview shows the domain controller's health and replication.
-- **Shared folders (Samba)**: per-user and per-group Read only, Read/Write and Deny permissions; guest access; hidden shares; recycle bin; **Time Machine** targets with an optional size limit; folder sizes and free space on the volume; a folder picker with filtering and quick locations; sortable columns and a read-only filesystem ACL view.
+- **Shared folders (Samba)**: per-user and per-group Read only, Read/Write and Deny permissions; guest access; hidden shares; recycle bin; **Time Machine** targets with an optional size limit; **ZFS quotas** on folders that are their own dataset; folder sizes and free space on the volume; a folder picker with filtering and quick locations; sortable columns and a read-only filesystem ACL view.
 - **NFS**: per-folder NFS clients (read-only or read/write, root squashing, insecure ports), shown in the Shared Folders table. One list of exports is kept in sync for **both** the kernel NFS server and **NFS-Ganesha**, and you choose which one runs. The running server's configuration is the primary copy.
 - **Services**: independently start/stop and enable/disable at boot smbd, nmbd, NFS, Avahi and WS-Discovery; install supported missing services and dependencies with confirmation (apt).
 - **Network bindings**: restrict where each file-sharing service listens or advertises itself. Service Status shows the configured binding. Choose interfaces in the Configure dialog; NFS-Ganesha binds to one address on the selected interface. These control local listeners, not client access.
@@ -149,6 +149,42 @@ Inspect `pct config <CTID>` and create the container mount directory before conf
 
 Raw ZFS pool capacity differs from dataset-usable space.
 
+## ZFS quotas
+
+A shared folder can have a quota when it is **its own ZFS dataset**, mounted at the folder. The quota is ZFS
+`refquota`: it limits the data in that dataset (snapshots and child datasets don't count), for SMB, NFS and local
+writes alike. A folder inside a larger dataset can't have one. Storage Console doesn't create datasets or move data.
+
+Set it under **Shared Folders → Edit → General → Quota**. Sizes are binary (`2T` is 2 TiB), and ZFS refuses a quota
+below what the folder already holds.
+
+**A server with its own ZFS** needs no setup.
+
+**In a container (Proxmox LXC)**, `zfs` runs on the host, so install the quota service there. It accepts one kind of
+request from the container: set or remove `refquota` on a dataset that the host's configuration allows.
+
+```sh
+# On the Proxmox host, from a reviewed checkout
+sudo install -m 0755 host/storage-console-quota /usr/local/sbin/storage-console-quota
+sudo install -m 0644 host/storage-console-quota.service /etc/systemd/system/storage-console-quota.service
+sudo install -m 0644 host/storage-console-quota.conf.example /etc/storage-console-quota.conf
+sudoedit /etc/storage-console-quota.conf        # add your allow = lines
+sudo mkdir -p /var/lib/storage-console-quota
+sudo chown 100000:100000 /var/lib/storage-console-quota   # container root, unprivileged LXC (privileged: leave as root)
+sudo systemctl daemon-reload
+sudo systemctl enable --now storage-console-quota
+pct set CTID -mp9 /var/lib/storage-console-quota,mp=/mnt/storage-console-quota   # use a free mpN slot
+```
+
+Restart the container if the new mount doesn't appear. Then choose **Settings → ZFS quotas → Quota folder…** and enter `/mnt/storage-console-quota`.
+
+Each limited dataset has to be visible in the container as its own mount: a bind mount of a parent dataset does not
+include its child datasets, so give each one its own `mpN` entry. For a volume Proxmox itself manages
+(`subvol-…`), use `pct resize` instead, so Proxmox's recorded size stays right.
+
+Anyone with root in the container can raise or remove the quota of an allowed dataset, so list only the datasets
+that container serves.
+
 ## Development
 
 The plugin is plain JavaScript with no build step. The files are in `src/`:
@@ -161,6 +197,7 @@ The plugin is plain JavaScript with no build step. The files are in `src/`:
 | `app.js` | page shell, state and shared helpers (plain DOM) |
 | `pages-*.js` | the pages: Overview, Logs and Settings (`pages-system.js`), Users and User Groups (`pages-users.js`), Shared Folders, SMB and NFS (`pages-shares.js`), Service Status (`pages-services.js`), the Active Directory section (`pages-domain.js`) |
 | `cockpit-storage-console-runner` | the root helper |
+| `../host/` | optional host services: health report and ZFS quotas |
 | `app.css` | styles (follows Cockpit's light and dark theme) |
 
 To work on it live, link the folder into your Cockpit user directory and reload the browser after each edit:
@@ -169,7 +206,7 @@ To work on it live, link the folder into your Cockpit user directory and reload 
 ln -s "$PWD/src" ~/.local/share/cockpit/storage-console
 ```
 
-Tests: `node tests/storage-console.test.js`, `node tests/storage-transfer.test.js`, `python3 tests/runner.test.py`, `python3 tests/logs.test.py`, and the browser test `python3 tests/ui/ui.test.py` (needs `pip install playwright` and Google Chrome). `tests/directory.test.py` runs the root helper's Active Directory commands against a real Samba domain controller; it changes the domain, so it only runs as root with `STORAGE_CONSOLE_AD_TEST=1` on a throwaway server (CI provisions one). `tests/replication.test.py` does the same for replication repair with a second controller (`STORAGE_CONSOLE_AD_PEER_CONF`, its smb.conf; `STORAGE_CONSOLE_AD_ADMIN_PASSWORD` for role transfers).
+Tests: `node tests/storage-console.test.js`, `node tests/storage-transfer.test.js`, `python3 tests/runner.test.py`, `python3 tests/logs.test.py`, `python3 tests/quota.test.py`, and the browser test `python3 tests/ui/ui.test.py` (needs `pip install playwright` and Google Chrome). `tests/directory.test.py` runs the root helper's Active Directory commands against a real Samba domain controller; it changes the domain, so it only runs as root with `STORAGE_CONSOLE_AD_TEST=1` on a throwaway server (CI provisions one). `tests/replication.test.py` does the same for replication repair with a second controller (`STORAGE_CONSOLE_AD_PEER_CONF`, its smb.conf; `STORAGE_CONSOLE_AD_ADMIN_PASSWORD` for role transfers).
 
 ## Releases
 
